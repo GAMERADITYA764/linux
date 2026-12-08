@@ -10,8 +10,8 @@ set -Eeuo pipefail
 IFS=$'\n\t'
 umask 077
 
-APP_NAME="Aditya Linux Toolkit"
-APP_VERSION="1.0.0"
+APP_NAME="Aditya Linux Cmd"
+APP_VERSION="V-1.0"
 AUTHOR="Gamer Aditya"
 STATE_DIR="/var/lib/aditya-linux-toolkit"
 BACKUP_DIR="/var/backups/aditya-linux-toolkit"
