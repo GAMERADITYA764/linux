@@ -1,0 +1,1341 @@
+#!/usr/bin/env bash
+# =============================================================================
+# Gamer_Aditya (v2.0.0)
+# All-in-One Pterodactyl, Web & Tunnel Manager & VPS Administration Toolkit
+# Made by gamer_aditya764
+# Supports: Ubuntu 22.04 / 24.04, Debian 12 / 13 (amd64 / arm64)
+# =============================================================================
+
+set -u
+IFS=$'\n\t'
+umask 077
+
+APP_NAME="Gamer_Aditya"
+APP_VERSION="2.0.0"
+AUTHOR="gamer_aditya764"
+
+STATE_DIR="/var/lib/aditya-linux-toolkit"
+DEPS_STAMP="${STATE_DIR}/.deps_ready"
+BACKUP_DIR="/var/backups/aditya-linux-toolkit"
+LOG_DIR="/var/log/aditya-linux-toolkit"
+LOG_FILE="${LOG_DIR}/toolkit.log"
+SYSTEMD_DIR="/etc/systemd/system"
+
+
+WINGS_BIN="/usr/local/bin/wings"
+WINGS_CONFIG="/etc/pterodactyl/config.yml"
+WINGS_SERVICE="${SYSTEMD_DIR}/wings.service"
+CLOUDFLARED_SERVICE_PREFIX="aditya-cloudflared-"
+
+# ------------------------------- UI / Logging -------------------------------
+
+if [[ -t 1 ]]; then
+  RED=$'\033[0;31m'
+  GREEN=$'\033[0;32m'
+  YELLOW=$'\033[1;33m'
+  BLUE=$'\033[0;34m'
+  CYAN=$'\033[0;36m'
+  MAGENTA=$'\033[0;35m'
+  WHITE=$'\033[1;37m'
+  BOLD=$'\033[1m'
+  DIM=$'\033[2m'
+  RESET=$'\033[0m'
+else
+  RED=""; GREEN=""; YELLOW=""; BLUE=""; CYAN=""; MAGENTA=""
+  WHITE=""; BOLD=""; DIM=""; RESET=""
+fi
+
+mkdir -p "$LOG_DIR" 2>/dev/null || true
+
+log() {
+  local level="$1"; shift
+  local msg="$*"
+  printf '[%s] [%s] %s\n' "$(date '+%F %T')" "$level" "$msg" >> "$LOG_FILE" 2>/dev/null || true
+}
+
+info()    { printf '%s[i]%s %s\n' "$BLUE" "$RESET" "$*"; log INFO "$*"; }
+success() { printf '%s[+]%s %s\n' "$GREEN" "$RESET" "$*"; log OK "$*"; }
+warn()    { printf '%s[!]%s %s\n' "$YELLOW" "$RESET" "$*"; log WARN "$*"; }
+error()   { printf '%s[x]%s %s\n' "$RED" "$RESET" "$*" >&2; log ERROR "$*"; }
+line()    { printf ' %s%s%s\n' "$DIM" "────────────────────────────────────────────────────" "$RESET"; }
+pause()   { echo; read -r -p "${DIM}Press Enter to continue...${RESET}" _ || true; }
+
+ask_yes_no() {
+  local prompt="$1" answer
+  while true; do
+    read -r -p "$prompt [y/N]: " answer || return 1
+    case "${answer,,}" in
+      y|yes) return 0 ;;
+      n|no|"") return 1 ;;
+      *) echo "Please answer y or n." ;;
+    esac
+  done
+}
+
+read_secret() {
+  local prompt="$1" value=""
+  read -r -s -p "$prompt" value || true
+  echo >&2
+  printf '%s' "$value"
+}
+
+have() { command -v "$1" >/dev/null 2>&1; }
+valid_name() { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$ ]]; }
+valid_domain() { [[ "$1" == *.* && "$1" != *" "* && ! "$1" =~ ^[-.] && "$1" =~ ^[A-Za-z0-9.-]+$ ]]; }
+
+need_root() {
+  if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
+    error "This operation requires root privileges."
+    info "Run with: sudo bash $0"
+    return 1
+  fi
+}
+
+# Run a menu action safely without letting non-zero exit codes kill the UI.
+run_action() {
+  local fn="$1"
+  shift
+  if ! "$fn" "$@"; then
+    log WARN "Action '${fn}' returned non-zero status."
+  fi
+  return 0
+}
+
+# Status badges
+badge_cmd() {
+  if have "$1"; then printf '%s● installed%s' "$GREEN" "$RESET"
+  else printf '%s○ not installed%s' "$DIM" "$RESET"; fi
+}
+
+badge_service() {
+  local unit="$1"
+  if systemctl is-active --quiet "$unit" 2>/dev/null; then
+    printf '%s▶ running%s' "$GREEN" "$RESET"
+  elif systemctl list-unit-files "$unit" --no-legend 2>/dev/null | grep -q "^${unit}"; then
+    printf '%s■ stopped%s' "$YELLOW" "$RESET"
+  fi
+}
+
+item()    { printf '   %s[%2s]%s  %s\n' "$CYAN$BOLD" "$1" "$RESET" "$2"; }
+section() { printf '\n  %s◆ %s%s\n' "$YELLOW$BOLD" "$1" "$RESET"; }
+
+# Run a command silently (output goes to the log) and show only a spinner.
+spin() {
+  local msg="$1"; shift
+  local frames='|/-\' i=0 pid rc=0
+  "$@" </dev/null >>"$LOG_FILE" 2>&1 &
+  pid=$!
+  trap ':' INT
+  if [[ -t 1 ]]; then
+    while kill -0 "$pid" 2>/dev/null; do
+      printf '\r  %s%s%s  %s' "$CYAN" "${frames:i++%4:1}" "$RESET" "$msg"
+      sleep 0.1
+    done
+  fi
+  wait "$pid" || rc=$?
+  trap - INT
+  if ((rc == 0)); then printf '\r\033[K  %s✔%s  %s\n' "$GREEN" "$RESET" "$msg"
+  else printf '\r\033[K  %s✘%s  %s\n' "$RED" "$RESET" "$msg"; fi
+  return "$rc"
+}
+
+cloudflared_path() {
+  command -v cloudflared 2>/dev/null || echo "/usr/bin/cloudflared"
+}
+
+# ------------------------------- OS Detection -------------------------------
+
+OS_ID="unknown"
+OS_VERSION="unknown"
+OS_CODENAME=""
+PRETTY_NAME="Linux"
+ARCH="unknown"
+
+detect_os() {
+  if [[ ! -r /etc/os-release ]]; then
+    error "Cannot identify this Linux distribution (/etc/os-release missing)."
+    return 1
+  fi
+
+  # shellcheck disable=SC1091
+  . /etc/os-release
+  OS_ID="${ID:-unknown}"
+  OS_VERSION="${VERSION_ID:-unknown}"
+  OS_CODENAME="${VERSION_CODENAME:-}"
+  PRETTY_NAME="${PRETTY_NAME:-$OS_ID $OS_VERSION}"
+
+  local raw_arch
+  raw_arch="$(dpkg --print-architecture 2>/dev/null || uname -m)"
+  case "$raw_arch" in
+    amd64|x86_64)  ARCH="amd64" ;;
+    arm64|aarch64) ARCH="arm64" ;;
+    *)
+      error "Unsupported architecture: ${raw_arch} (supported: amd64, arm64)"
+      return 1
+      ;;
+  esac
+
+  case "${OS_ID}:${OS_VERSION}" in
+    ubuntu:22.04|ubuntu:24.04|debian:12|debian:13)
+      ;;
+    ubuntu:*|debian:*)
+      warn "Untested ${PRETTY_NAME} release. Officially tested on Ubuntu 22.04/24.04 & Debian 12/13."
+      ;;
+    *)
+      error "Unsupported OS: ${PRETTY_NAME}"
+      echo "Supported: Ubuntu 22.04 / 24.04 and Debian 12 / 13 (apt-based)."
+      return 1
+      ;;
+  esac
+}
+
+init_state() {
+  need_root || return 1
+  mkdir -p "$STATE_DIR" "$BACKUP_DIR" "$LOG_DIR"
+  chmod 700 "$STATE_DIR" "$BACKUP_DIR"
+  touch "$LOG_FILE"
+  chmod 600 "$LOG_FILE"
+}
+
+apt_update() {
+  need_root || return 1
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update
+}
+
+apt_install() {
+  need_root || return 1
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get install -y --no-install-recommends "$@"
+}
+
+pkg_available() {
+  apt-cache show "$1" >/dev/null 2>&1
+}
+
+base_dependencies() {
+  need_root || return 1
+  info "Updating package lists and installing base dependencies..."
+  apt_update || { error "apt-get update failed."; return 1; }
+
+  # Note: software-properties-common is omitted because it was removed in Debian 13.
+  local -a core_pkgs=(
+    ca-certificates curl wget gnupg lsb-release apt-transport-https
+    tar gzip xz-utils unzip jq openssl procps
+    iproute2 dnsutils net-tools lsof
+  )
+  local -a install_list=()
+  local pkg
+  for pkg in "${core_pkgs[@]}"; do
+    if pkg_available "$pkg"; then
+      install_list+=("$pkg")
+    else
+      warn "Skipping unavailable package: ${pkg}"
+    fi
+  done
+
+  if ((${#install_list[@]} > 0)); then
+    apt_install "${install_list[@]}" || { error "Failed to install base dependencies."; return 1; }
+  fi
+
+  touch "$DEPS_STAMP"
+  success "Base dependencies are ready."
+}
+
+ensure_dependencies_once() {
+  local missing=0 cmd pkg failed=0
+  for cmd in curl wget jq openssl dig ip ss; do
+    have "$cmd" || { missing=1; break; }
+  done
+  [[ -f "$DEPS_STAMP" && "$missing" -eq 0 ]] && return 0
+
+  clear 2>/dev/null || true
+  printf '\n  %sInstalling requirements%s\n\n' "$BOLD$CYAN" "$RESET"
+  export DEBIAN_FRONTEND=noninteractive
+  local -a apt=(apt-get -o DPkg::Lock::Timeout=120)
+
+  spin "Updating package lists" "${apt[@]}" update || failed=1
+  for pkg in ca-certificates curl wget gnupg lsb-release apt-transport-https \
+             tar gzip xz-utils unzip jq openssl procps iproute2 dnsutils net-tools lsof; do
+    ((failed)) && break
+    pkg_available "$pkg" || continue
+    spin "$pkg" "${apt[@]}" install -y --no-install-recommends "$pkg" || failed=1
+  done
+
+  if ((failed)); then
+    printf '\n'; error "Setup failed. Details: ${LOG_FILE}"
+    return 1
+  fi
+  touch "$DEPS_STAMP"
+  printf '\n  %sAll requirements ready.%s\n' "$GREEN" "$RESET"
+  sleep 1
+}
+
+# --------------------------- System Info & Banner ---------------------------
+
+get_mem_summary() {
+  free -h 2>/dev/null | awk '/^Mem:/ {printf "%s / %s", $3, $2}' || echo "N/A"
+}
+
+get_disk_summary() {
+  df -h / 2>/dev/null | awk 'NR==2 {printf "%s / %s (%s)", $3, $2, $5}' || echo "N/A"
+}
+
+get_ip_summary() {
+  hostname -I 2>/dev/null | awk '{print $1}' || echo "N/A"
+}
+
+get_uptime_summary() {
+  uptime -p 2>/dev/null | sed 's/^up //' || uptime 2>/dev/null || echo "N/A"
+}
+
+rule() { printf ' %s%s%s\n' "$CYAN" "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━" "$RESET"; }
+
+banner() {
+  clear 2>/dev/null || true
+  echo
+  rule
+  printf '          %s⚡  G A M E R _ A D I T Y A  ⚡%s\n' "$BOLD$MAGENTA" "$RESET"
+  printf '             %sServer Control Panel · v%s%s\n' "$DIM" "$APP_VERSION" "$RESET"
+  rule
+  printf '  %sOS  %s %s (%s)\n' "$CYAN" "$RESET" "$PRETTY_NAME" "$ARCH"
+  printf '  %sIP  %s %s\n' "$CYAN" "$RESET" "$(get_ip_summary)"
+  printf '  %sRAM %s %s\n' "$CYAN" "$RESET" "$(get_mem_summary)"
+  printf '  %sDISK%s %s\n' "$CYAN" "$RESET" "$(get_disk_summary)"
+  rule
+}
+
+# ----------------------------- Common Installers ----------------------------
+
+install_fastfetch() {
+  need_root || return 1
+  if pkg_available fastfetch; then
+    apt_install fastfetch && { success "Fastfetch installed via APT."; return 0; }
+  fi
+
+  info "Fastfetch not in default APT repos; downloading official GitHub release for ${ARCH}..."
+  local ff_arch tmp deb_url
+  case "$ARCH" in
+    amd64) ff_arch="amd64" ;;
+    arm64) ff_arch="aarch64" ;;
+  esac
+  tmp="$(mktemp -d)"
+  deb_url="https://github.com/fastfetch-cli/fastfetch/releases/latest/download/fastfetch-linux-${ff_arch}.deb"
+  if curl -fL --retry 3 --connect-timeout 20 -o "${tmp}/fastfetch.deb" "$deb_url"; then
+    dpkg -i "${tmp}/fastfetch.deb" || { apt-get install -f -y && dpkg -i "${tmp}/fastfetch.deb"; }
+    rm -rf "$tmp"
+    have fastfetch && { fastfetch --version; success "Fastfetch installed."; return 0; }
+  fi
+  rm -rf "$tmp"
+  error "Fastfetch installation failed."
+  return 1
+}
+
+install_monitor() {
+  need_root || return 1
+  apt_install btop htop || { error "Failed to install btop/htop."; return 1; }
+  success "btop and htop installed."
+}
+
+install_git_tools() {
+  need_root || return 1
+  apt_install git || { error "Failed to install git."; return 1; }
+
+  if ! pkg_available gh; then
+    info "Adding official GitHub CLI (gh) APT repository..."
+    install -d -m 0755 /etc/apt/keyrings
+    curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg |
+      dd of=/etc/apt/keyrings/githubcli-archive-keyring.gpg status=none
+    chmod go+r /etc/apt/keyrings/githubcli-archive-keyring.gpg
+    echo "deb [arch=${ARCH} signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" \
+      > /etc/apt/sources.list.d/github-cli.list
+    apt_update || { error "Failed to refresh APT after adding GitHub CLI repo."; return 1; }
+  fi
+
+  apt_install gh || { error "Failed to install GitHub CLI (gh)."; return 1; }
+  success "Git and GitHub CLI installed."
+  info "Authenticate GitHub when needed with: gh auth login"
+}
+
+install_editors() {
+  need_root || return 1
+  apt_install nano vim || { error "Failed to install Nano/Vim."; return 1; }
+  success "Nano and Vim installed."
+}
+
+# ---------------------------------- Docker ----------------------------------
+
+install_docker() {
+  need_root || return 1
+  info "Installing Docker Engine from Docker's official APT repository..."
+  apt_install ca-certificates curl gnupg || return 1
+  install -m 0755 -d /etc/apt/keyrings
+  curl -fsSL "https://download.docker.com/linux/${OS_ID}/gpg" |
+    gpg --dearmor --yes -o /etc/apt/keyrings/docker.gpg || { error "Failed to fetch Docker GPG key."; return 1; }
+  chmod a+r /etc/apt/keyrings/docker.gpg
+
+  local suite
+  suite="${OS_CODENAME:-$(. /etc/os-release && echo "${VERSION_CODENAME:-}")}"
+  if [[ -z "$suite" ]]; then
+    error "Could not determine OS codename for Docker repository."
+    return 1
+  fi
+
+  echo "deb [arch=${ARCH} signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/${OS_ID} ${suite} stable" \
+    > /etc/apt/sources.list.d/docker.list
+  apt_update || return 1
+  apt_install docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin || {
+    error "Docker installation failed."
+    return 1
+  }
+  systemctl enable --now docker || warn "Docker installed, but systemd failed to start it (check container virtualization limits)."
+  docker --version 2>/dev/null || true
+  docker compose version 2>/dev/null || true
+  success "Docker and Docker Compose plugin installed."
+}
+
+# -------------------------------- Cloudflare --------------------------------
+
+cloudflared_package_install() {
+  need_root || return 1
+  local url tmp deb_file
+  case "$ARCH" in
+    amd64) url="https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb" ;;
+    arm64) url="https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-arm64.deb" ;;
+  esac
+
+  tmp="$(mktemp -d)"
+  deb_file="${tmp}/cloudflared.deb"
+
+  info "Downloading cloudflared (.deb) for ${ARCH}..."
+  info "Source: ${url}"
+  if ! curl -fL --retry 3 --connect-timeout 20 --output "$deb_file" "$url"; then
+    rm -rf "$tmp"
+    error "Failed to download cloudflared.deb."
+    return 1
+  fi
+
+  info "Installing cloudflared.deb via dpkg..."
+  if ! dpkg -i "$deb_file"; then
+    warn "Resolving missing dependencies with apt-get install -f..."
+    apt-get install -f -y || { rm -rf "$tmp"; error "Dependency resolution failed."; return 1; }
+    dpkg -i "$deb_file" || { rm -rf "$tmp"; error "dpkg installation failed."; return 1; }
+  fi
+  rm -rf "$tmp"
+
+  if ! have cloudflared; then
+    error "cloudflared command not found after installation."
+    return 1
+  fi
+
+  cloudflared --version
+  success "cloudflared installed at $(cloudflared_path)."
+}
+
+CF_SERVICE="${SYSTEMD_DIR}/cloudflared.service"
+CF_ENV="/etc/cloudflared/token.env"
+
+cf_write_service() {
+  local protocol="$1"
+  cat > "$CF_SERVICE" <<EOF
+[Unit]
+Description=Cloudflare Tunnel
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+EnvironmentFile=${CF_ENV}
+ExecStart=$(cloudflared_path) tunnel --no-autoupdate --protocol ${protocol} run
+Restart=always
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target
+EOF
+}
+
+# Restart with the given protocol and wait up to 30s for a real connection.
+cf_try() {
+  local since i
+  cf_write_service "$1"
+  systemctl daemon-reload
+  systemctl enable cloudflared >>"$LOG_FILE" 2>&1
+  since="$(date +%s)"
+  systemctl restart cloudflared || return 1
+  for ((i = 0; i < 30; i++)); do
+    journalctl -u cloudflared --since "@${since}" --no-pager 2>/dev/null |
+      grep "Registered tunnel connection" >/dev/null && return 0
+    sleep 1
+  done
+  return 1
+}
+
+cloudflare_connect() {
+  need_root || return 1
+  if ! have cloudflared; then
+    spin "Installing cloudflared" cloudflared_package_install || return 1
+  fi
+
+  local token mode
+  info "Paste the tunnel token from your Cloudflare dashboard (input is hidden)."
+  token="$(read_secret 'Token: ')"
+  token="${token##* }"   # accepts the full 'service install <token>' command too
+  [[ "$token" =~ ^[A-Za-z0-9_=-]{20,}$ ]] || { error "That does not look like a tunnel token."; return 1; }
+
+  echo "Connection type:"
+  item 1 "Auto (normal, falls back to HTTP/2)"
+  item 2 "HTTP/2 (if UDP is blocked)"
+  item 3 "QUIC"
+  read -r -p "Choice [1]: " mode
+
+  local -a protocols
+  case "${mode:-1}" in
+    1) protocols=(auto http2) ;;
+    2) protocols=(http2) ;;
+    3) protocols=(quic) ;;
+    *) warn "Invalid selection."; return 1 ;;
+  esac
+
+  mkdir -p /etc/cloudflared
+  printf 'TUNNEL_TOKEN=%s\n' "$token" > "$CF_ENV"
+  chmod 600 "$CF_ENV"
+
+  local p
+  for p in "${protocols[@]}"; do
+    if spin "Connecting (${p})" cf_try "$p"; then
+      success "Tunnel connected. It restarts and reconnects automatically."
+      return 0
+    fi
+  done
+  error "Not connected yet. It will keep retrying in the background."
+  info "Check the token, or see: journalctl -u cloudflared -n 50"
+  return 1
+}
+
+cloudflare_uninstall() {
+  need_root || return 1
+  ask_yes_no "Stop all tunnels on this server and remove cloudflared?" || return 0
+  local f
+  for f in "$CF_SERVICE" "${SYSTEMD_DIR}/${CLOUDFLARED_SERVICE_PREFIX}"*.service; do
+    [[ -e "$f" ]] || continue
+    systemctl disable --now "${f##*/}" >>"$LOG_FILE" 2>&1 || true
+    rm -f "$f"
+  done
+  rm -f "$CF_ENV"
+  systemctl daemon-reload
+  if dpkg -s cloudflared >/dev/null 2>&1; then
+    spin "Removing cloudflared" apt-get purge -y cloudflared || return 1
+  fi
+  success "cloudflared removed. Delete the tunnel itself in the Cloudflare dashboard if unused."
+}
+
+cloudflare_menu() {
+  while true; do
+    banner
+    echo "${BOLD}CLOUDFLARE TUNNEL${RESET}  $(badge_cmd cloudflared) $(badge_service cloudflared.service)"
+    item 1 "Install"
+    item 2 "Connect Tunnel"
+    item 3 "Uninstall"
+    item 0 "Back"
+    line
+    read -r -p "Select: " c || return 0
+    case "$c" in
+      1) run_action cloudflared_package_install; pause ;;
+      2) run_action cloudflare_connect; pause ;;
+      3) run_action cloudflare_uninstall; pause ;;
+      0) return 0 ;;
+      *) warn "Invalid selection."; pause ;;
+    esac
+  done
+}
+
+# ------------------------------- Network Tools ------------------------------
+
+dns_diagnostics() {
+  local domain
+  read -r -p "Domain to check (example.com): " domain
+  valid_domain "$domain" || { error "Invalid domain."; return 1; }
+  echo
+  echo "${BOLD}A records:${RESET}";    dig +short A "$domain" || true
+  echo "${BOLD}AAAA records:${RESET}"; dig +short AAAA "$domain" || true
+  echo "${BOLD}MX records:${RESET}";   dig +short MX "$domain" || true
+  echo "${BOLD}NS records:${RESET}";   dig +short NS "$domain" || true
+  echo "${BOLD}TXT records:${RESET}";  dig +short TXT "$domain" || true
+  echo "${BOLD}Resolver:${RESET}"
+  resolvectl status 2>/dev/null | head -n 20 || cat /etc/resolv.conf
+}
+
+network_diagnostics() {
+  echo "${BOLD}Interfaces${RESET}"; ip -brief address
+  echo; echo "${BOLD}Routes${RESET}"; ip route
+  echo; echo "${BOLD}Listening sockets${RESET}"; ss -tulpen 2>/dev/null | head -n 40 || ss -tuln | head -n 40
+  echo; echo "${BOLD}Connectivity${RESET}"
+  ping -c 2 -W 2 1.1.1.1 || true
+  ping -c 2 -W 2 cloudflare.com || true
+}
+
+ssl_diagnostics() {
+  local domain
+  read -r -p "Domain to inspect: " domain
+  valid_domain "$domain" || { error "Invalid domain."; return 1; }
+  echo | openssl s_client -servername "$domain" -connect "${domain}:443" 2>/dev/null |
+    openssl x509 -noout -subject -issuer -dates -ext subjectAltName 2>/dev/null ||
+    warn "Could not retrieve a TLS certificate from ${domain}:443."
+}
+
+network_menu() {
+  while true; do
+    banner
+    echo "${BOLD}NETWORK & DNS TOOLS${RESET}"
+    item 1 "DNS diagnostics"
+    item 2 "Network interfaces, routes & listening ports"
+    item 3 "SSL/TLS certificate diagnostics"
+    item 0 "Back"
+    line
+    read -r -p "Select: " c
+    case "$c" in
+      1) run_action dns_diagnostics; pause ;;
+      2) run_action network_diagnostics; pause ;;
+      3) run_action ssl_diagnostics; pause ;;
+      0) return 0 ;;
+      *) warn "Invalid selection."; pause ;;
+    esac
+  done
+}
+
+# ----------------------------- Security / SSH -------------------------------
+
+install_ufw() {
+  need_root || return 1
+  apt_install ufw || return 1
+  success "UFW installed. It has NOT been enabled yet."
+}
+
+install_fail2ban() {
+  need_root || return 1
+  apt_install fail2ban || return 1
+  systemctl enable --now fail2ban
+  success "Fail2ban installed and started."
+}
+
+security_menu() {
+  while true; do
+    banner
+    echo "${BOLD}SECURITY TOOLS${RESET}  UFW: $(badge_cmd ufw)  Fail2ban: $(badge_service fail2ban.service)"
+    item 1 "Install UFW"
+    item 2 "UFW status"
+    item 3 "Enable UFW (with automatic SSH port safety rule)"
+    item 4 "Install & start Fail2ban"
+    item 5 "Fail2ban status"
+    item 6 "Backup & validate SSH config (/etc/ssh/sshd_config)"
+    item 0 "Back"
+    line
+    read -r -p "Select: " c
+    case "$c" in
+      1) run_action install_ufw; pause ;;
+      2) ufw status verbose 2>/dev/null || warn "UFW not installed."; pause ;;
+      3)
+        need_root || { pause; continue; }
+        have ufw || apt_install ufw || { pause; continue; }
+        local sshport
+        sshport="$(sshd -T 2>/dev/null | awk '$1=="port"{print $2; exit}')"
+        sshport="${sshport:-22}"
+        warn "Allowing SSH on TCP port ${sshport} before enabling UFW."
+        ufw allow "${sshport}/tcp"
+        ufw allow OpenSSH 2>/dev/null || true
+        if ask_yes_no "Enable UFW now? Keep your current SSH session open to verify."; then
+          ufw --force enable
+          ufw status verbose
+        fi
+        pause
+        ;;
+      4) run_action install_fail2ban; pause ;;
+      5) fail2ban-client status 2>/dev/null || warn "Fail2ban is not active."; pause ;;
+      6)
+        need_root || { pause; continue; }
+        mkdir -p "${BACKUP_DIR}/ssh"
+        cp -a /etc/ssh/sshd_config "${BACKUP_DIR}/ssh/sshd_config.$(date +%Y%m%d-%H%M%S).bak"
+        if sshd -t; then
+          success "SSH config syntax is valid. Backup saved in ${BACKUP_DIR}/ssh."
+        else
+          error "SSH config syntax check failed."
+        fi
+        pause
+        ;;
+      0) return 0 ;;
+      *) warn "Invalid selection."; pause ;;
+    esac
+  done
+}
+
+# ---------------------------- Pterodactyl Wings -----------------------------
+
+install_wings_binary() {
+  need_root || return 1
+  local url tmp
+  case "$ARCH" in
+    amd64) url="https://github.com/pterodactyl/wings/releases/latest/download/wings_linux_amd64" ;;
+    arm64) url="https://github.com/pterodactyl/wings/releases/latest/download/wings_linux_arm64" ;;
+  esac
+  tmp="$(mktemp)"
+  info "Downloading latest Pterodactyl Wings binary for ${ARCH}..."
+  if ! curl -fL --retry 3 --connect-timeout 20 -o "$tmp" "$url"; then
+    rm -f "$tmp"
+    error "Failed to download Wings binary."
+    return 1
+  fi
+  install -o root -g root -m 0755 "$tmp" "$WINGS_BIN"
+  rm -f "$tmp"
+  "$WINGS_BIN" --version 2>/dev/null || "$WINGS_BIN" version 2>/dev/null || true
+  success "Wings binary installed at ${WINGS_BIN}."
+}
+
+wings_setup_service() {
+  need_root || return 1
+  if [[ ! -x "$WINGS_BIN" ]]; then
+    warn "Install Wings binary first (option 1)."
+    return 1
+  fi
+  mkdir -p /etc/pterodactyl
+  if [[ ! -s "$WINGS_CONFIG" ]]; then
+    warn "Wings config.yml is missing at ${WINGS_CONFIG}."
+    echo "Generate node config from your Pterodactyl Panel and save it to ${WINGS_CONFIG}."
+    ask_yes_no "Create systemd service anyway?" || return 0
+  fi
+
+  cat > "$WINGS_SERVICE" <<'EOF'
+[Unit]
+Description=Pterodactyl Wings Daemon
+After=docker.service
+Requires=docker.service
+PartOf=docker.service
+
+[Service]
+User=root
+WorkingDirectory=/etc/pterodactyl
+LimitNOFILE=4096
+RuntimeDirectory=wings
+RuntimeDirectoryMode=0755
+PIDFile=/run/wings/daemon.pid
+ExecStart=/usr/local/bin/wings
+Restart=on-failure
+StartLimitInterval=180
+StartLimitBurst=30
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  systemctl daemon-reload
+  systemctl enable wings
+  if [[ -s "$WINGS_CONFIG" ]]; then
+    systemctl restart wings
+    success "Wings systemd service configured and started."
+  else
+    warn "Service enabled but not started because ${WINGS_CONFIG} is missing."
+  fi
+}
+
+wings_menu() {
+  while true; do
+    banner
+    echo "${BOLD}PTERODACTYL WINGS MANAGER${RESET}  $(badge_cmd wings) $(badge_service wings.service)"
+    item 1 "Install / update Wings binary"
+    item 2 "Install Docker prerequisite $(badge_cmd docker)"
+    item 3 "Configure / enable Wings systemd service"
+    item 4 "Start Wings"
+    item 5 "Stop Wings"
+    item 6 "Restart Wings"
+    item 7 "Wings status"
+    item 8 "View Wings logs"
+    item 9 "Check Wings config.yml"
+    item 10 "Uninstall Wings service and binary"
+    item 0 "Back"
+    line
+    read -r -p "Select: " c
+    case "$c" in
+      1) run_action install_wings_binary; pause ;;
+      2) run_action install_docker; pause ;;
+      3) run_action wings_setup_service; pause ;;
+      4) systemctl start wings || true; pause ;;
+      5) systemctl stop wings || true; pause ;;
+      6) systemctl restart wings || true; pause ;;
+      7) systemctl status wings --no-pager || true; pause ;;
+      8) journalctl -u wings -n 100 --no-pager || true; pause ;;
+      9) if [[ -s "$WINGS_CONFIG" ]]; then success "Config file exists: ${WINGS_CONFIG}"; else warn "Missing or empty: ${WINGS_CONFIG}"; fi; pause ;;
+      10)
+        warn "This removes the Wings service and binary (not your containers or Panel data)."
+        if ask_yes_no "Uninstall Wings service and binary?"; then
+          systemctl disable --now wings 2>/dev/null || true
+          rm -f "$WINGS_SERVICE" "$WINGS_BIN"
+          systemctl daemon-reload
+          success "Wings service and binary removed."
+        fi
+        pause
+        ;;
+      0) return 0 ;;
+      *) warn "Invalid selection."; pause ;;
+    esac
+  done
+}
+
+# ------------------------------ Backup / Restore ----------------------------
+
+backup_collect_paths() {
+  local -a candidates=(
+    "etc/ssh" "etc/cloudflared" "root/.cloudflared"
+    "etc/pterodactyl" "etc/ufw" "etc/fail2ban" "etc/systemd/system"
+  )
+  local p
+  for p in "${candidates[@]}"; do
+    [[ -e "/${p}" ]] && printf '%s\n' "$p"
+  done
+}
+
+backup_create() {
+  need_root || return 1
+  mkdir -p "$BACKUP_DIR"
+  local stamp archive
+  stamp="$(date +%Y%m%d-%H%M%S)"
+  archive="${BACKUP_DIR}/system-config-${stamp}.tar.gz"
+
+  local -a targets=()
+  while IFS= read -r line_path; do
+    targets+=("$line_path")
+  done < <(backup_collect_paths)
+
+  if ((${#targets[@]} == 0)); then
+    warn "No target configuration directories found to back up."
+    return 1
+  fi
+
+  info "Backing up ${#targets[@]} configuration directories..."
+  if ! tar --ignore-failed-read -czpf "$archive" -C / "${targets[@]}" 2>"${LOG_DIR}/backup-${stamp}.warnings"; then
+    error "Backup failed. Check ${LOG_DIR}/backup-${stamp}.warnings"
+    return 1
+  fi
+  chmod 600 "$archive"
+  success "Backup created: ${archive}"
+  warn "Archive may contain keys/tokens. Keep ${BACKUP_DIR} secure."
+}
+
+backup_restore() {
+  need_root || return 1
+  shopt -s nullglob
+  local files=("$BACKUP_DIR"/*.tar.gz)
+  shopt -u nullglob
+  if ((${#files[@]} == 0)); then
+    warn "No backups found in ${BACKUP_DIR}."
+    return 0
+  fi
+
+  echo "Available backups:"
+  local i=1 f
+  for f in "${files[@]}"; do
+    printf ' %d) %s (%s)\n' "$i" "$(basename "$f")" "$(du -h "$f" | awk '{print $1}')"
+    i=$((i + 1))
+  done
+
+  read -r -p "Choose backup number: " choice
+  if [[ ! "$choice" =~ ^[0-9]+$ ]] || ((choice < 1 || choice > ${#files[@]})); then
+    error "Invalid selection."
+    return 1
+  fi
+
+  local archive="${files[$((choice - 1))]}"
+  echo "Selected: ${archive}"
+  warn "Restore overwrites matching files. A safety snapshot will be created first."
+  ask_yes_no "Continue with restore?" || return 0
+
+  local -a targets=()
+  while IFS= read -r line_path; do
+    targets+=("$line_path")
+  done < <(backup_collect_paths)
+
+  if ((${#targets[@]} > 0)); then
+    local pre="${BACKUP_DIR}/pre-restore-$(date +%Y%m%d-%H%M%S).tar.gz"
+    tar --ignore-failed-read -czpf "$pre" -C / "${targets[@]}" 2>/dev/null || true
+  fi
+
+  tar -xzpf "$archive" -C / || { error "Restore failed."; return 1; }
+  systemctl daemon-reload
+  success "Restore completed."
+}
+
+backup_menu() {
+  while true; do
+    banner
+    echo "${BOLD}LOCAL BACKUP & RESTORE${RESET}"
+    item 1 "Create configuration backup"
+    item 2 "List backups"
+    item 3 "Restore backup"
+    item 4 "Show backup directory size"
+    item 0 "Back"
+    line
+    read -r -p "Select: " c
+    case "$c" in
+      1) run_action backup_create; pause ;;
+      2) ls -lh "$BACKUP_DIR" 2>/dev/null || warn "Backup directory is empty."; pause ;;
+      3) run_action backup_restore; pause ;;
+      4) du -sh "$BACKUP_DIR" 2>/dev/null || true; pause ;;
+      0) return 0 ;;
+      *) warn "Invalid selection."; pause ;;
+    esac
+  done
+}
+
+# ---------------------------- Server Diagnostics ----------------------------
+
+vps_diagnostics() {
+  banner
+  echo "${BOLD}VPS FULL DIAGNOSTICS${RESET}"
+  echo "Hostname:     $(hostname)"
+  echo "Uptime:       $(get_uptime_summary)"
+  echo "Kernel:       $(uname -r)"
+  echo "OS:           ${PRETTY_NAME}"
+  echo "Architecture: ${ARCH}"
+  echo
+  echo "${BOLD}CPU:${RESET}"
+  lscpu 2>/dev/null | grep -E 'Model name|CPU\(s\)|Architecture' | head -n 5 || true
+  echo
+  echo "${BOLD}Memory:${RESET}"
+  free -h
+  echo
+  echo "${BOLD}Disks:${RESET}"
+  df -hT -x tmpfs -x devtmpfs
+  echo
+  echo "${BOLD}Top CPU Processes:${RESET}"
+  ps -eo pid,comm,%cpu,%mem --sort=-%cpu | head -n 12
+}
+
+installed_overview() {
+  banner
+  echo "${BOLD}INSTALLED TOOLS & SERVICES OVERVIEW${RESET}"
+  printf ' %-22s %s\n' "cloudflared:"    "$(badge_cmd cloudflared)"
+  printf ' %-22s %s\n' "docker:"         "$(badge_cmd docker) $(badge_service docker.service)"
+  printf ' %-22s %s\n' "wings:"          "$(badge_cmd wings) $(badge_service wings.service)"
+  printf ' %-22s %s\n' "ufw:"            "$(badge_cmd ufw)"
+  printf ' %-22s %s\n' "fail2ban:"       "$(badge_cmd fail2ban-client) $(badge_service fail2ban.service)"
+  printf ' %-22s %s\n' "python3:" "$(badge_cmd python3)"
+  printf ' %-22s %s\n' "node:" "$(badge_cmd node)"
+  printf ' %-22s %s\n' "java:" "$(badge_cmd java)"
+  printf ' %-22s %s\n' "fastfetch:"      "$(badge_cmd fastfetch)"
+  printf ' %-22s %s\n' "btop / htop:"    "$(badge_cmd btop) / $(badge_cmd htop)"
+  printf ' %-22s %s\n' "git / gh:"       "$(badge_cmd git) / $(badge_cmd gh)"
+  line
+}
+
+service_menu() {
+  while true; do
+    banner
+    echo "${BOLD}SERVICE MANAGER${RESET}"
+    item 1 "List running services"
+    item 2 "Check service status"
+    item 3 "Start service"
+    item 4 "Stop service"
+    item 5 "Restart service"
+    item 6 "Enable service at boot"
+    item 7 "Disable service at boot"
+    item 0 "Back"
+    line
+    read -r -p "Select: " c
+    case "$c" in
+      1) systemctl list-units --type=service --state=running --no-pager; pause ;;
+      2|3|4|5|6|7)
+        read -r -p "Service name (example: docker, nginx, cloudflared): " svc
+        if [[ ! "$svc" =~ ^[A-Za-z0-9_.@:-]+$ ]]; then
+          error "Invalid service name."
+          pause
+          continue
+        fi
+        case "$c" in
+          2) systemctl status "$svc" --no-pager || true ;;
+          3) systemctl start "$svc" && success "Started ${svc}." ;;
+          4) ask_yes_no "Stop ${svc}?" && systemctl stop "$svc" && success "Stopped ${svc}." ;;
+          5) ask_yes_no "Restart ${svc}?" && systemctl restart "$svc" && success "Restarted ${svc}." ;;
+          6) systemctl enable "$svc" && success "Enabled ${svc}." ;;
+          7) ask_yes_no "Disable ${svc} at boot?" && systemctl disable "$svc" && success "Disabled ${svc}." ;;
+        esac
+        pause
+        ;;
+      0) return 0 ;;
+      *) warn "Invalid selection."; pause ;;
+    esac
+  done
+}
+
+# ------------------------------- Cleanup ----------------------------------
+
+system_cleanup() {
+  need_root || return 1
+  warn "Removes cached APT packages and unused dependencies (keeps user files intact)."
+  ask_yes_no "Run apt cleanup?" || return 0
+  apt-get autoremove -y
+  apt-get clean
+  success "Package cleanup completed."
+}
+
+# --------------------------------- Submenus ---------------------------------
+
+confirm_install() {
+  local label="$1" fn="$2"
+  echo
+  printf '%sInstall: %s?%s\n' "$BOLD" "$label" "$RESET"
+  if ask_yes_no "Continue"; then
+    run_action "$fn"
+  else
+    info "Skipped: ${label}"
+  fi
+}
+
+
+utilities_menu() {
+  while true; do
+    banner
+    echo "${BOLD}LINUX UTILITIES${RESET}"
+    item 1 "Fastfetch $(badge_cmd fastfetch)"
+    item 2 "btop / htop $(badge_cmd btop)"
+    item 3 "Git / GitHub CLI $(badge_cmd gh)"
+    item 4 "Nano / Vim $(badge_cmd vim)"
+    item 0 "Back"
+    line
+    read -r -p "Select: " c
+    case "$c" in
+      1) run_action install_fastfetch; pause ;;
+      2) run_action install_monitor; pause ;;
+      3) run_action install_git_tools; pause ;;
+      4) run_action install_editors; pause ;;
+      0) return 0 ;;
+      *) warn "Invalid selection."; pause ;;
+    esac
+  done
+}
+
+pterodactyl_install() {
+  need_root || return 1
+  local url="https://ptero.nobitahost.in/" tmp rc=0
+  warn "This runs a third-party script from ${url} as root."
+  ask_yes_no "Continue?" || return 0
+  tmp="$(mktemp)"
+  if ! curl -fsSL "$url" -o "$tmp" || [[ ! -s "$tmp" ]]; then
+    rm -f "$tmp"
+    error "Could not download the Pterodactyl installer."
+    return 1
+  fi
+  bash "$tmp" || rc=$?
+  rm -f "$tmp"
+  ((rc == 0)) || error "Pterodactyl installer exited with code ${rc}."
+  return "$rc"
+}
+
+env_value() {
+  sed -n "s/^$1=//p" "$2" | head -n 1 | tr -d "\"'\r"
+}
+
+pterodactyl_uninstall() {
+  need_root || return 1
+  local dir="/var/www/pterodactyl" bak db="" user="" answer u f
+  [[ -f "${dir}/artisan" ]] || { warn "No Pterodactyl panel found in ${dir}."; return 0; }
+
+  warn "This removes the panel files, queue worker, cron job and Nginx site."
+  read -r -p "Type DELETE to continue: " answer
+  [[ "$answer" == "DELETE" ]] || { info "Cancelled."; return 0; }
+
+  bak="${BACKUP_DIR}/panel-removed-$(date +%Y%m%d-%H%M%S)"
+  mkdir -p "$bak"
+  if [[ -f "${dir}/.env" ]]; then
+    db="$(env_value DB_DATABASE "${dir}/.env")"
+    user="$(env_value DB_USERNAME "${dir}/.env")"
+  fi
+  spin "Backing up panel files" tar -czf "${bak}/panel.tar.gz" -C /var/www pterodactyl ||
+    { error "Backup failed. Nothing was removed."; return 1; }
+
+  if valid_name "$db" && have mysqldump &&
+     ask_yes_no "Also delete the database '${db}' (servers, users, nodes)?"; then
+    if mysqldump --single-transaction "$db" > "${bak}/database.sql" 2>>"$LOG_FILE"; then
+      mysql -e "DROP DATABASE \`${db}\`;" && success "Database deleted."
+      if valid_name "$user" && [[ "$user" != "root" ]]; then
+        mysql -e "DROP USER IF EXISTS '${user}'@'127.0.0.1'; DROP USER IF EXISTS '${user}'@'localhost';" || true
+      fi
+    else
+      error "Database backup failed, so the database was kept."
+    fi
+  fi
+
+  systemctl disable --now pteroq 2>/dev/null || true
+  rm -f "${SYSTEMD_DIR}/pteroq.service" \
+        /etc/nginx/sites-enabled/pterodactyl.conf /etc/nginx/sites-available/pterodactyl.conf
+  for u in root www-data; do
+    if crontab -u "$u" -l 2>/dev/null | grep -q "${dir}/artisan"; then
+      crontab -u "$u" -l | grep -v "${dir}/artisan" | crontab -u "$u" -
+    fi
+  done
+  rm -rf "$dir"
+  systemctl daemon-reload
+  systemctl reload nginx 2>/dev/null || true
+  success "Panel removed. Backup saved in ${bak}"
+  info "Nginx, PHP, MariaDB and Wings are still installed."
+}
+
+# ------------------------------- Nginx + SSL --------------------------------
+
+nginx_ssl_setup() {
+  need_root || return 1
+  local domain email port conf
+  read -r -p "Domain (example: panel.example.com): " domain
+  valid_domain "$domain" || { error "Invalid domain."; return 1; }
+  read -r -p "Email for SSL notices: " email
+  [[ "$email" == *@*.* ]] || { error "Invalid email."; return 1; }
+  info "Point the domain's DNS to this server first."
+  ask_yes_no "Agree to the Let's Encrypt terms and continue?" || return 0
+
+  spin "Updating package lists" apt_update || return 1
+  spin "Installing Nginx and Certbot" apt_install nginx certbot python3-certbot-nginx || return 1
+
+  if ! grep -RqsE "server_name[[:space:]]+([^;]*[[:space:]])?${domain//./\\.}([[:space:]]|;)" \
+       /etc/nginx/sites-enabled /etc/nginx/conf.d; then
+    read -r -p "Local app port to serve on this domain (example: 3000): " port
+    [[ "$port" =~ ^[0-9]{1,5}$ ]] && ((10#$port >= 1 && 10#$port <= 65535)) ||
+      { error "Invalid port."; return 1; }
+    conf="/etc/nginx/sites-available/${domain}.conf"
+    [[ -e "$conf" ]] && { error "${conf} already exists. Check it first."; return 1; }
+    cat > "$conf" <<EOF
+server {
+    listen 80;
+    listen [::]:80;
+    server_name ${domain};
+
+    location / {
+        proxy_pass http://127.0.0.1:${port};
+        proxy_http_version 1.1;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection "upgrade";
+    }
+}
+EOF
+    ln -s "$conf" "/etc/nginx/sites-enabled/${domain}.conf"
+    if ! nginx -t >>"$LOG_FILE" 2>&1; then
+      rm -f "/etc/nginx/sites-enabled/${domain}.conf" "$conf"
+      error "Nginx config test failed. See ${LOG_FILE}"
+      return 1
+    fi
+  fi
+
+  if have ufw && ufw status | grep -q "Status: active"; then
+    ufw allow 80/tcp >/dev/null
+    ufw allow 443/tcp >/dev/null
+  fi
+  systemctl enable --now nginx && systemctl reload nginx || { error "Nginx failed to start."; return 1; }
+  spin "Getting free SSL certificate" certbot --nginx -d "$domain" -m "$email" \
+    --agree-tos --redirect --non-interactive ||
+    { error "SSL failed. Check DNS and ports 80/443. Log: ${LOG_FILE}"; return 1; }
+  success "https://${domain} is ready."
+}
+
+install_node() {
+  need_root || return 1
+  echo "Choose Node.js version:"
+  item 1 "20 LTS"
+  item 2 "22 LTS"
+  item 3 "24 Current/LTS"
+  item 4 "Distribution default package"
+  item 0 "Cancel"
+  read -r -p "Choice [0-4]: " choice
+  local major=""
+  case "$choice" in
+    1) major=20 ;;
+    2) major=22 ;;
+    3) major=24 ;;
+    4)
+      apt_install nodejs npm || { error "Failed to install distro Node.js."; return 1; }
+      node --version 2>/dev/null || true
+      npm --version 2>/dev/null || true
+      success "Distribution Node.js installed."
+      return 0
+      ;;
+    0|"") warn "Cancelled."; return 0 ;;
+    *) warn "Invalid selection."; return 1 ;;
+  esac
+
+  info "Installing Node.js ${major}.x from NodeSource..."
+  install -d -m 0755 /etc/apt/keyrings
+  curl -fsSL "https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key" |
+    gpg --dearmor --yes -o /etc/apt/keyrings/nodesource.gpg || { error "Failed to fetch NodeSource GPG key."; return 1; }
+  chmod 0644 /etc/apt/keyrings/nodesource.gpg
+  echo "deb [arch=${ARCH} signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_${major}.x nodistro main" \
+    > /etc/apt/sources.list.d/nodesource.list
+  apt_update || return 1
+  apt_install nodejs || return 1
+  node --version
+  npm --version
+  success "Node.js ${major}.x installed."
+}
+
+install_python() {
+  need_root || return 1
+  apt_install python3 python3-pip python3-venv python3-dev build-essential || {
+    error "Failed to install Python packages."
+    return 1
+  }
+  python3 --version
+  success "Python environment installed."
+  info "Tip: Use 'python3 -m venv myenv' for isolated project dependencies."
+}
+
+install_java() {
+  need_root || return 1
+  echo "Choose Java OpenJDK version:"
+  item 1 "Java 17 $(pkg_available openjdk-17-jdk && printf '%s[Available]%s' "$GREEN" "$RESET" || printf '%s[Unavailable]%s' "$DIM" "$RESET")"
+  item 2 "Java 21 $(pkg_available openjdk-21-jdk && printf '%s[Available]%s' "$GREEN" "$RESET" || printf '%s[Unavailable]%s' "$DIM" "$RESET")"
+  item 3 "Java 25 $(pkg_available openjdk-25-jdk && printf '%s[Available]%s' "$GREEN" "$RESET" || printf '%s[Unavailable]%s' "$DIM" "$RESET")"
+  item 4 "List all available OpenJDK packages in APT"
+  item 0 "Cancel"
+  read -r -p "Choice [0-4]: " choice
+  local pkg=""
+  case "$choice" in
+    1) pkg="openjdk-17-jdk" ;;
+    2) pkg="openjdk-21-jdk" ;;
+    3) pkg="openjdk-25-jdk" ;;
+    4) apt-cache search '^openjdk-[0-9]+-jdk$' || true; return 0 ;;
+    0|"") warn "Cancelled."; return 0 ;;
+    *) warn "Invalid selection."; return 1 ;;
+  esac
+
+  if ! pkg_available "$pkg"; then
+    error "Package '${pkg}' is not available in your OS repositories (${PRETTY_NAME})."
+    info "Run option 4 to view available OpenJDK versions."
+    return 1
+  fi
+
+  apt_install "$pkg" || { error "Failed to install ${pkg}."; return 1; }
+  java -version 2>&1 || true
+  success "${pkg} installed."
+}
+
+applications_menu() {
+  while true; do
+    banner
+    echo "${BOLD}APPLICATIONS${RESET}"
+    item 1 "Node.js   $(badge_cmd node)"
+    item 2 "Python    $(badge_cmd python3)"
+    item 3 "Java      $(badge_cmd java)"
+    item 0 "Back"
+    line
+    read -r -p "Select: " c || return 0
+    case "$c" in
+      1) run_action install_node; pause ;;
+      2) run_action install_python; pause ;;
+      3) run_action install_java; pause ;;
+      0) return 0 ;;
+      *) warn "Invalid selection."; pause ;;
+    esac
+  done
+}
+
+pterodactyl_menu() {
+  while true; do
+    banner
+    echo "${BOLD}PTERODACTYL${RESET}"
+    section "PANEL"
+    item 1 "Install / Fix"
+    item 2 "Uninstall"
+    section "WINGS"
+    item 3 "Wings Manager        $(badge_cmd wings) $(badge_service wings.service)"
+    section "SSL"
+    item 4 "Nginx + Free SSL     $(badge_cmd nginx)"
+    echo
+    item 0 "Back"
+    line
+    read -r -p "Select: " c || return 0
+    case "$c" in
+      1) run_action pterodactyl_install; pause ;;
+      2) run_action pterodactyl_uninstall; pause ;;
+      3) wings_menu ;;
+      4) run_action nginx_ssl_setup; pause ;;
+      0) return 0 ;;
+      *) warn "Invalid selection."; pause ;;
+    esac
+  done
+}
+
+main_menu() {
+  while true; do
+    banner
+    section "MAIN MENU"
+    item 1 "Pterodactyl          Panel, Wings, SSL"
+    item 2 "Cloudflare Tunnel    $(badge_cmd cloudflared)"
+    item 3 "Applications         Node.js, Python, Java"
+    item 4 "Docker & Compose     $(badge_cmd docker)"
+    item 5 "Network & DNS"
+    item 6 "Utilities            Fastfetch, btop, Git, Vim"
+    item 7 "Security             UFW, Fail2ban, SSH"
+    section "SERVER"
+    item 8 "VPS Diagnostics"
+    item 9 "Installed Overview"
+    item 10 "Backup & Restore"
+    item 11 "Service Manager"
+    item 12 "System Cleanup"
+    item 13 "Refresh Requirements"
+    echo
+    item 0 "Exit"
+    line
+    read -r -p " ${BOLD}Select ›${RESET} " choice || exit 0
+    case "$choice" in
+      1)  pterodactyl_menu ;;
+      2)  cloudflare_menu ;;
+      3)  applications_menu ;;
+      4)  confirm_install "Docker and Docker Compose" install_docker; pause ;;
+      5)  network_menu ;;
+      6)  utilities_menu ;;
+      7)  security_menu ;;
+      8)  run_action vps_diagnostics; pause ;;
+      9)  run_action installed_overview; pause ;;
+      10) backup_menu ;;
+      11) service_menu ;;
+      12) run_action system_cleanup; pause ;;
+      13) rm -f "$DEPS_STAMP"; run_action ensure_dependencies_once; pause ;;
+      0)  echo "Thank you for using ${APP_NAME}."; exit 0 ;;
+      *)  warn "Invalid selection."; pause ;;
+    esac
+  done
+}
+
+# ----------------------------------- CLI ------------------------------------
+
+print_help() {
+  cat <<EOF
+${APP_NAME} v${APP_VERSION} - Made by ${AUTHOR}
+
+Usage:
+  sudo bash $0              Launch interactive toolkit menu
+  bash $0 --version         Show version and author
+  bash $0 --help            Show this help message
+EOF
+}
+
+main() {
+  case "${1:-}" in
+    -h|--help)    print_help; exit 0 ;;
+    -v|--version) echo "${APP_NAME} v${APP_VERSION} (Made by ${AUTHOR})"; exit 0 ;;
+  esac
+
+  detect_os || exit 1
+  if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
+    if have sudo; then
+      exec sudo bash "$0" "$@"
+    fi
+    need_root || exit 1
+  fi
+
+  init_state || exit 1
+  ensure_dependencies_once || exit 1
+  main_menu
+}
+
+main "$@"
