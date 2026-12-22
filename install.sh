@@ -109,6 +109,10 @@ badge_cmd() {
 
 badge_service() {
   local unit="$1"
+  if [[ "$unit" == cloudflared.service && ! -d /run/systemd/system ]]; then
+    cf_running && printf '%s▶ running%s' "$GREEN" "$RESET"
+    return 0
+  fi
   if systemctl is-active --quiet "$unit" 2>/dev/null; then
     printf '%s▶ running%s' "$GREEN" "$RESET"
   elif systemctl list-unit-files "$unit" --no-legend 2>/dev/null | grep -q "^${unit}"; then
@@ -435,6 +439,46 @@ cloudflared_package_install() {
 CF_SERVICE="${SYSTEMD_DIR}/cloudflared.service"
 CF_ENV="/etc/cloudflared/token.env"
 
+CF_RUNNER="/usr/local/bin/gamer-cf-run"
+CF_PID="/run/gamer-cloudflared.pid"
+CF_LOG="${LOG_DIR}/cloudflared.log"
+
+has_systemd() { [[ -d /run/systemd/system ]]; }
+
+cf_running() {
+  local pid
+  pid="$(cat "$CF_PID" 2>/dev/null)" && [[ -n "$pid" ]] &&
+    grep -q "${CF_RUNNER##*/}" "/proc/${pid}/cmdline" 2>/dev/null
+}
+
+cf_stop() {
+  cf_running && kill -- "-$(cat "$CF_PID")" 2>/dev/null
+  rm -f "$CF_PID"
+}
+
+# No systemd (containers): a small loop restarts cloudflared if it exits.
+cf_try_nosystemd() {
+  local i
+  cf_stop
+  cat > "$CF_RUNNER" <<EOF
+#!/usr/bin/env bash
+set -a; . "${CF_ENV}"; set +a
+while true; do
+  "$(cloudflared_path)" tunnel --no-autoupdate --protocol $1 run
+  sleep 5
+done
+EOF
+  chmod 700 "$CF_RUNNER"
+  : > "$CF_LOG"
+  setsid bash "$CF_RUNNER" </dev/null >>"$CF_LOG" 2>&1 &
+  echo $! > "$CF_PID"
+  for ((i = 0; i < 30; i++)); do
+    grep -q "Registered tunnel connection" "$CF_LOG" && return 0
+    sleep 1
+  done
+  return 1
+}
+
 cf_write_service() {
   local protocol="$1"
   cat > "$CF_SERVICE" <<EOF
@@ -459,6 +503,7 @@ EOF
 # Restart with the given protocol and wait up to 30s for a real connection.
 cf_try() {
   local since i
+  has_systemd || { cf_try_nosystemd "$1"; return; }
   cf_write_service "$1"
   systemctl daemon-reload
   systemctl enable cloudflared >>"$LOG_FILE" 2>&1
@@ -511,11 +556,13 @@ cloudflare_connect() {
   for p in "${protocols[@]}"; do
     if spin "Connecting (${p})" cf_try "$p"; then
       success "Tunnel connected. It restarts and reconnects automatically."
+      has_systemd || warn "No systemd here: after a reboot, connect the tunnel again."
       return 0
     fi
   done
   error "Not connected yet. It will keep retrying in the background."
-  info "Check the token, or see: journalctl -u cloudflared -n 50"
+  if has_systemd; then info "Check the token, or see: journalctl -u cloudflared -n 50"
+  else info "Check the token, or see: tail -n 50 ${CF_LOG}"; fi
   return 1
 }
 
@@ -525,11 +572,12 @@ cloudflare_uninstall() {
   local f
   for f in "$CF_SERVICE" "${SYSTEMD_DIR}/${CLOUDFLARED_SERVICE_PREFIX}"*.service; do
     [[ -e "$f" ]] || continue
-    systemctl disable --now "${f##*/}" >>"$LOG_FILE" 2>&1 || true
+    has_systemd && systemctl disable --now "${f##*/}" >>"$LOG_FILE" 2>&1
     rm -f "$f"
   done
-  rm -f "$CF_ENV"
-  systemctl daemon-reload
+  cf_stop
+  rm -f "$CF_ENV" "$CF_RUNNER"
+  has_systemd && systemctl daemon-reload
   if dpkg -s cloudflared >/dev/null 2>&1; then
     spin "Removing cloudflared" apt-get purge -y cloudflared || return 1
   fi
