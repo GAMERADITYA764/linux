@@ -479,10 +479,15 @@ cloudflare_connect() {
   fi
 
   local token mode
-  info "Paste the tunnel token from your Cloudflare dashboard (input is hidden)."
-  token="$(read_secret 'Token: ')"
-  token="${token##* }"   # accepts the full 'service install <token>' command too
-  [[ "$token" =~ ^[A-Za-z0-9_=-]{20,}$ ]] || { error "That does not look like a tunnel token."; return 1; }
+  info "Paste the token or the full command from Cloudflare (input is hidden)."
+  token="$(read_secret 'Paste: ')"
+  # Pick the token (starts with eyJ) out of any command around it.
+  if [[ ! "$token" =~ eyJ[A-Za-z0-9_=-]{20,} ]]; then
+    error "No tunnel token found in what you pasted."
+    return 1
+  fi
+  token="${BASH_REMATCH[0]}"
+  success "Token detected."
 
   echo "Connection type:"
   item 1 "Auto (normal, falls back to HTTP/2)"
