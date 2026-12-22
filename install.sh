@@ -674,10 +674,12 @@ security_menu() {
 
 install_wings_binary() {
   need_root || return 1
-  local url tmp
+  local url tmp wtag
+  wtag="$(latest_v1 wings)"
+  [[ -n "$wtag" ]] || { error "Could not find a Wings release."; return 1; }
   case "$ARCH" in
-    amd64) url="https://github.com/pterodactyl/wings/releases/latest/download/wings_linux_amd64" ;;
-    arm64) url="https://github.com/pterodactyl/wings/releases/latest/download/wings_linux_arm64" ;;
+    amd64) url="https://github.com/pterodactyl/wings/releases/download/${wtag}/wings_linux_amd64" ;;
+    arm64) url="https://github.com/pterodactyl/wings/releases/download/${wtag}/wings_linux_arm64" ;;
   esac
   tmp="$(mktemp)"
   info "Downloading latest Pterodactyl Wings binary for ${ARCH}..."
@@ -1013,22 +1015,207 @@ utilities_menu() {
   done
 }
 
-pterodactyl_install() {
-  need_root || return 1
-  local url="https://ptero.nobitahost.in/" tmp rc=0
-  warn "This runs a third-party script from ${url} as root."
-  ask_yes_no "Continue?" || return 0
+PANEL_DIR="/var/www/pterodactyl"
+
+# Newest stable 1.x release (2.0 has different install steps).
+latest_v1() {
+  curl -fsSL "https://api.github.com/repos/pterodactyl/$1/releases?per_page=100" |
+    jq -r '[.[] | select((.prerelease|not) and (.tag_name|startswith("v1."))) | .tag_name][0] // empty'
+}
+
+panel_packages() {
+  export DEBIAN_FRONTEND=noninteractive
+  PHP_VER="8.3"
+  apt_update || return 1
+  case "${OS_ID}:${OS_VERSION}" in
+    ubuntu:24.04) ;;
+    debian:12) PHP_VER="8.2" ;;
+    ubuntu:22.04)
+      apt_install software-properties-common || return 1
+      LC_ALL=C.UTF-8 add-apt-repository -y ppa:ondrej/php && apt_update || return 1 ;;
+    debian:13)
+      curl -fsSL https://packages.sury.org/php/apt.gpg -o /etc/apt/trusted.gpg.d/sury-php.gpg || return 1
+      echo "deb https://packages.sury.org/php/ ${OS_CODENAME} main" > /etc/apt/sources.list.d/sury-php.list
+      apt_update || return 1 ;;
+    *) echo "Unsupported OS for the panel"; return 1 ;;
+  esac
+  local -a pkgs=(mariadb-server nginx redis-server tar unzip git cron certbot python3-certbot-nginx)
+  local e
+  for e in common cli gd mysql mbstring bcmath xml fpm curl zip; do pkgs+=("php${PHP_VER}-${e}"); done
+  apt_install "${pkgs[@]}" || return 1
+  systemctl enable --now mariadb redis-server nginx cron "php${PHP_VER}-fpm"
+}
+
+install_composer() {
+  have composer && return 0
+  local tmp rc=1
   tmp="$(mktemp)"
-  if ! curl -fsSL "$url" -o "$tmp" || [[ ! -s "$tmp" ]]; then
-    rm -f "$tmp"
-    error "Could not download the Pterodactyl installer."
-    return 1
+  if curl -fsSL https://getcomposer.org/installer -o "$tmp" &&
+     [[ "$(curl -fsSL https://composer.github.io/installer.sig)" == "$(sha384sum "$tmp" | cut -d' ' -f1)" ]]; then
+    "php${PHP_VER}" "$tmp" --install-dir=/usr/local/bin --filename=composer && rc=0
   fi
-  bash "$tmp" || rc=$?
   rm -f "$tmp"
-  ((rc == 0)) || error "Pterodactyl installer exited with code ${rc}."
   return "$rc"
 }
+
+panel_download() {
+  local tag
+  tag="$(latest_v1 panel)"
+  [[ -n "$tag" ]] || return 1
+  mkdir -p "$PANEL_DIR" && cd "$PANEL_DIR" || return 1
+  curl -fL --retry 3 -o panel.tar.gz "https://github.com/pterodactyl/panel/releases/download/${tag}/panel.tar.gz" &&
+    tar -xzf panel.tar.gz && rm -f panel.tar.gz && chmod -R 755 storage/* bootstrap/cache/
+}
+
+panel_composer() {
+  cd "$PANEL_DIR" && COMPOSER_ALLOW_SUPERUSER=1 "php${PHP_VER}" "$(command -v composer)" \
+    install --no-dev --optimize-autoloader --no-interaction
+}
+
+panel_art() { "php${PHP_VER}" "${PANEL_DIR}/artisan" "$@"; }
+
+panel_services() {
+  chown -R www-data:www-data "$PANEL_DIR"
+  cat > "${SYSTEMD_DIR}/pteroq.service" <<UNIT
+[Unit]
+Description=Pterodactyl Queue Worker
+After=redis-server.service
+
+[Service]
+User=www-data
+Group=www-data
+Restart=always
+ExecStart=/usr/bin/php${PHP_VER} ${PANEL_DIR}/artisan queue:work --queue=high,standard,low --sleep=3 --tries=3
+StartLimitInterval=180
+StartLimitBurst=30
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+  local job="* * * * * php${PHP_VER} ${PANEL_DIR}/artisan schedule:run >> /dev/null 2>&1"
+  if ! crontab -l 2>/dev/null | grep "${PANEL_DIR}/artisan" >/dev/null; then
+    { crontab -l 2>/dev/null; echo "$job"; } | crontab -
+  fi
+  systemctl daemon-reload
+  systemctl enable pteroq && systemctl restart pteroq
+}
+
+panel_repair() {
+  PHP_VER="$(php -r 'echo PHP_MAJOR_VERSION.".".PHP_MINOR_VERSION;' 2>/dev/null)"
+  [[ "$PHP_VER" =~ ^8\.[23]$ ]] || PHP_VER="8.3"
+  have "php${PHP_VER}" || { error "PHP ${PHP_VER} was not found."; return 1; }
+  info "Panel found. Repairing it (your data and key are kept)."
+  spin "Checking Composer" install_composer &&
+  spin "Repairing panel files" panel_composer &&
+  spin "Clearing cache" panel_art optimize:clear &&
+  spin "Updating database" panel_art migrate --seed --force &&
+  spin "Restarting services" panel_services &&
+  spin "Restarting web server" systemctl restart "php${PHP_VER}-fpm" nginx ||
+    { error "Repair failed. See ${LOG_FILE}"; return 1; }
+  success "Panel repaired."
+}
+
+panel_nginx() {
+  cat > /etc/nginx/sites-available/pterodactyl.conf <<CONF
+server {
+    listen 80;
+    server_name $1;
+    root ${PANEL_DIR}/public;
+    index index.php;
+    client_max_body_size 100m;
+
+    location / {
+        try_files \$uri \$uri/ /index.php?\$query_string;
+    }
+
+    location ~ \.php\$ {
+        fastcgi_split_path_info ^(.+\.php)(/.+)\$;
+        fastcgi_pass unix:/run/php/php${PHP_VER}-fpm.sock;
+        fastcgi_index index.php;
+        include fastcgi_params;
+        fastcgi_param PHP_VALUE "upload_max_filesize = 100M \n post_max_size=100M";
+        fastcgi_param SCRIPT_FILENAME \$document_root\$fastcgi_script_name;
+        fastcgi_param HTTP_PROXY "";
+    }
+
+    location ~ /\.ht {
+        deny all;
+    }
+}
+CONF
+  ln -sf /etc/nginx/sites-available/pterodactyl.conf /etc/nginx/sites-enabled/pterodactyl.conf
+  nginx -t && systemctl reload nginx
+}
+
+pterodactyl_install() {
+  need_root || return 1
+  local marker="${STATE_DIR}/panel.installing"
+  if [[ -f "${PANEL_DIR}/.env" && ! -f "$marker" ]]; then
+    panel_repair
+    return
+  fi
+
+  local domain email tz ssl=0 scheme="http" pass
+  read -r -p "Panel domain (example: panel.example.com): " domain
+  valid_domain "$domain" || { error "Invalid domain."; return 1; }
+  read -r -p "Your email: " email
+  [[ "$email" == *@*.* ]] || { error "Invalid email."; return 1; }
+  read -r -p "Timezone [Asia/Kolkata]: " tz
+  tz="${tz:-Asia/Kolkata}"
+  if ask_yes_no "Add free SSL (domain must point here; accepts Let's Encrypt terms)?"; then
+    ssl=1; scheme="https"
+  fi
+
+  spin "Installing requirements" panel_packages || { error "See ${LOG_FILE}"; return 1; }
+  PHP_VER="8.3"; [[ "${OS_ID}:${OS_VERSION}" == "debian:12" ]] && PHP_VER="8.2"
+
+  if [[ ! -f "$marker" ]] && [[ -n "$(mysql -N -e 'SHOW TABLES FROM panel' 2>/dev/null)" ]]; then
+    error "A database called 'panel' already has data. Nothing was changed."
+    return 1
+  fi
+  touch "$marker"
+
+  spin "Installing Composer" install_composer &&
+  spin "Downloading panel" panel_download &&
+  spin "Installing panel packages" panel_composer || { error "See ${LOG_FILE}"; return 1; }
+
+  pass="$(openssl rand -hex 24)"
+  mysql <<SQL || { error "Database setup failed."; return 1; }
+CREATE DATABASE IF NOT EXISTS panel;
+CREATE USER IF NOT EXISTS 'pterodactyl'@'127.0.0.1' IDENTIFIED BY '${pass}';
+ALTER USER 'pterodactyl'@'127.0.0.1' IDENTIFIED BY '${pass}';
+GRANT ALL PRIVILEGES ON panel.* TO 'pterodactyl'@'127.0.0.1' WITH GRANT OPTION;
+SQL
+
+  [[ -f "${PANEL_DIR}/.env" ]] || cp "${PANEL_DIR}/.env.example" "${PANEL_DIR}/.env"
+  chmod 640 "${PANEL_DIR}/.env"
+  grep -q '^APP_KEY=base64:' "${PANEL_DIR}/.env" || panel_art key:generate --force >>"$LOG_FILE" 2>&1 || return 1
+
+  spin "Saving settings" panel_art p:environment:setup -n --author="$email" --url="${scheme}://${domain}" \
+    --timezone="$tz" --cache=redis --session=redis --queue=redis --settings-ui=true \
+    --redis-host=127.0.0.1 --redis-pass=null --redis-port=6379 &&
+  spin "Linking database" panel_art p:environment:database -n --host=127.0.0.1 --port=3306 \
+    --database=panel --username=pterodactyl --password="$pass" &&
+  spin "Creating tables" panel_art migrate --seed --force || { error "See ${LOG_FILE}"; return 1; }
+
+  echo; info "Create your admin account:"
+  panel_art p:user:make || warn "Admin not created. Later run: php ${PANEL_DIR}/artisan p:user:make"
+
+  spin "Starting services" panel_services &&
+  spin "Configuring web server" panel_nginx "$domain" || { error "See ${LOG_FILE}"; return 1; }
+
+  if ((ssl)); then
+    spin "Getting SSL certificate" certbot --nginx -d "$domain" -m "$email" \
+      --agree-tos --redirect --non-interactive ||
+      warn "SSL failed. Fix DNS, then use 'Nginx + Free SSL' in the menu."
+  fi
+
+  rm -f "$marker"
+  success "Panel ready: ${scheme}://${domain}"
+  warn "Save APP_KEY from ${PANEL_DIR}/.env somewhere safe."
+}
+
 
 env_value() {
   sed -n "s/^$1=//p" "$2" | head -n 1 | tr -d "\"'\r"
@@ -1328,7 +1515,9 @@ main() {
   detect_os || exit 1
   if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
     if have sudo; then
-      exec sudo bash "$0" "$@"
+      [[ -f "$0" ]] && exec sudo bash "$0" "$@"
+      # Started as bash <(curl ...): sudo cannot reopen that stream, so fetch again.
+      exec sudo bash -c 'bash <(curl -fsSL https://raw.githubusercontent.com/GAMERADITYA764/linux/main/install.sh)'
     fi
     need_root || exit 1
   fi
