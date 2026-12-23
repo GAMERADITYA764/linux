@@ -3,7 +3,7 @@
 # Gamer_Aditya (v2.0.0)
 # All-in-One Pterodactyl, Web & Tunnel Manager & VPS Administration Toolkit
 # Made by gamer_aditya764
-# Supports: Ubuntu 22.04 / 24.04, Debian 12 / 13 (amd64 / arm64)
+# Full support: Ubuntu 22.04/24.04, Debian 12/13. Basic tools: other Linux.
 # =============================================================================
 
 set -u
@@ -179,18 +179,10 @@ detect_os() {
       ;;
   esac
 
-  case "${OS_ID}:${OS_VERSION}" in
-    ubuntu:22.04|ubuntu:24.04|debian:12|debian:13)
-      ;;
-    ubuntu:*|debian:*)
-      warn "Untested ${PRETTY_NAME} release. Officially tested on Ubuntu 22.04/24.04 & Debian 12/13."
-      ;;
-    *)
-      error "Unsupported OS: ${PRETTY_NAME}"
-      echo "Supported: Ubuntu 22.04 / 24.04 and Debian 12 / 13 (apt-based)."
-      return 1
-      ;;
-  esac
+  if [[ "$(pm)" == none ]]; then
+    error "No supported package manager (apt, dnf, yum, pacman, zypper, apk)."
+    return 1
+  fi
 }
 
 init_state() {
@@ -201,20 +193,82 @@ init_state() {
   chmod 600 "$LOG_FILE"
 }
 
+pm() {
+  local c
+  for c in apt-get dnf yum pacman zypper apk; do
+    have "$c" && { echo "$c"; return; }
+  done
+  echo none
+}
+
+# Translate Debian package names for other distributions (one per line).
+pkg_names() {
+  local m p="$2"
+  m="$1"
+  case "$p" in
+    lsb-release|apt-transport-https) return ;;
+    dnsutils) case "$m" in pacman) p=bind ;; apk) p=bind-tools ;; *) p=bind-utils ;; esac ;;
+    iproute2) [[ "$m" == dnf || "$m" == yum ]] && p=iproute ;;
+    procps) [[ "$m" == dnf || "$m" == yum || "$m" == pacman ]] && p=procps-ng ;;
+    iputils-ping) p=iputils ;;
+    xz-utils) p=xz ;;
+    gnupg) [[ "$m" == dnf || "$m" == yum ]] && p=gnupg2 ;;
+    vim) [[ "$m" == dnf || "$m" == yum ]] && p=vim-enhanced ;;
+    python3) [[ "$m" == pacman ]] && p=python ;;
+    python3-pip) case "$m" in pacman) p=python-pip ;; apk) p=py3-pip ;; esac ;;
+    python3-venv) return ;;
+    python3-dev) case "$m" in pacman) return ;; apk) ;; *) p=python3-devel ;; esac ;;
+    build-essential) case "$m" in pacman) p=base-devel ;; apk) p=build-base ;; *) printf 'gcc\ngcc-c++\nmake\n'; return ;; esac ;;
+  esac
+  echo "$p"
+}
+
 apt_update() {
   need_root || return 1
   export DEBIAN_FRONTEND=noninteractive
-  apt-get update
+  case "$(pm)" in
+    apt-get) apt-get -o DPkg::Lock::Timeout=120 update ;;
+    dnf|yum) "$(pm)" -y makecache ;;
+    pacman) pacman -Syu --noconfirm ;;
+    zypper) zypper -n refresh ;;
+    apk) apk update ;;
+    *) echo "No supported package manager"; return 1 ;;
+  esac
 }
 
 apt_install() {
   need_root || return 1
   export DEBIAN_FRONTEND=noninteractive
-  apt-get install -y --no-install-recommends "$@"
+  local m p n
+  m="$(pm)"
+  if [[ "$m" == apt-get ]]; then
+    apt-get -o DPkg::Lock::Timeout=120 install -y --no-install-recommends "$@"
+    return
+  fi
+  local -a list=()
+  for p in "$@"; do
+    while IFS= read -r n; do
+      [[ -n "$n" ]] && list+=("$n")
+    done < <(pkg_names "$m" "$p")
+  done
+  ((${#list[@]})) || return 0
+  case "$m" in
+    dnf|yum) "$m" install -y "${list[@]}" ;;
+    pacman) pacman -S --needed --noconfirm "${list[@]}" ;;
+    zypper) zypper -n install "${list[@]}" ;;
+    apk) apk add "${list[@]}" ;;
+    *) return 1 ;;
+  esac
+}
+
+need_apt() {
+  [[ "$(pm)" == apt-get ]] && return 0
+  warn "This feature supports Ubuntu and Debian only."
+  return 1
 }
 
 pkg_available() {
-  apt-cache show "$1" >/dev/null 2>&1
+  [[ "$(pm)" != apt-get ]] || apt-cache show "$1" >/dev/null 2>&1
 }
 
 base_dependencies() {
@@ -256,14 +310,13 @@ ensure_dependencies_once() {
   clear 2>/dev/null || true
   printf '\n  %sInstalling requirements%s\n\n' "$BOLD$CYAN" "$RESET"
   export DEBIAN_FRONTEND=noninteractive
-  local -a apt=(apt-get -o DPkg::Lock::Timeout=120)
 
-  spin "Updating package lists" "${apt[@]}" update || failed=1
+  spin "Updating package lists" apt_update || failed=1
   for pkg in ca-certificates curl wget gnupg lsb-release apt-transport-https \
-             tar gzip xz-utils unzip jq openssl procps iproute2 dnsutils net-tools lsof; do
+             tar gzip xz-utils unzip jq openssl procps iproute2 iputils-ping dnsutils net-tools lsof; do
     ((failed)) && break
     pkg_available "$pkg" || continue
-    spin "$pkg" "${apt[@]}" install -y --no-install-recommends "$pkg" || failed=1
+    spin "$pkg" apt_install "$pkg" || failed=1
   done
 
   if ((failed)); then
@@ -343,6 +396,7 @@ install_monitor() {
 
 install_git_tools() {
   need_root || return 1
+  need_apt || return 1
   apt_install git || { error "Failed to install git."; return 1; }
 
   if ! pkg_available gh; then
@@ -371,6 +425,7 @@ install_editors() {
 
 install_docker() {
   need_root || return 1
+  need_apt || return 1
   info "Installing Docker Engine from Docker's official APT repository..."
   apt_install ca-certificates curl gnupg || return 1
   install -m 0755 -d /etc/apt/keyrings
@@ -392,7 +447,7 @@ install_docker() {
     error "Docker installation failed."
     return 1
   }
-  systemctl enable --now docker || warn "Docker installed, but systemd failed to start it (check container virtualization limits)."
+  svc_up docker || warn "Docker installed but did not start. Containers often cannot run Docker."
   docker --version 2>/dev/null || true
   docker compose version 2>/dev/null || true
   success "Docker and Docker Compose plugin installed."
@@ -402,6 +457,16 @@ install_docker() {
 
 cloudflared_package_install() {
   need_root || return 1
+  if [[ "$(pm)" != apt-get ]]; then
+    local bin
+    bin="$(mktemp)"
+    curl -fL --retry 3 -o "$bin" "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${ARCH}" &&
+      install -m 0755 "$bin" /usr/local/bin/cloudflared
+    local rc=$?
+    rm -f "$bin"
+    ((rc == 0)) && success "cloudflared installed."
+    return "$rc"
+  fi
   local url tmp deb_file
   case "$ARCH" in
     amd64) url="https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb" ;;
@@ -578,7 +643,8 @@ cloudflare_uninstall() {
   cf_stop
   rm -f "$CF_ENV" "$CF_RUNNER"
   has_systemd && systemctl daemon-reload
-  if dpkg -s cloudflared >/dev/null 2>&1; then
+  [[ "$(pm)" == apt-get ]] || rm -f /usr/local/bin/cloudflared
+  if have dpkg && dpkg -s cloudflared >/dev/null 2>&1; then
     spin "Removing cloudflared" apt-get purge -y cloudflared || return 1
   fi
   success "cloudflared removed. Delete the tunnel itself in the Cloudflare dashboard if unused."
@@ -647,7 +713,7 @@ network_menu() {
     item 3 "SSL/TLS certificate diagnostics"
     item 0 "Back"
     line
-    read -r -p "Select: " c
+    read -r -p "Select: " c || return 0
     case "$c" in
       1) run_action dns_diagnostics; pause ;;
       2) run_action network_diagnostics; pause ;;
@@ -669,7 +735,7 @@ install_ufw() {
 install_fail2ban() {
   need_root || return 1
   apt_install fail2ban || return 1
-  systemctl enable --now fail2ban
+  svc_up fail2ban || { error "Fail2ban did not start."; return 1; }
   success "Fail2ban installed and started."
 }
 
@@ -685,7 +751,7 @@ security_menu() {
     item 6 "Backup & validate SSH config (/etc/ssh/sshd_config)"
     item 0 "Back"
     line
-    read -r -p "Select: " c
+    read -r -p "Select: " c || return 0
     case "$c" in
       1) run_action install_ufw; pause ;;
       2) ufw status verbose 2>/dev/null || warn "UFW not installed."; pause ;;
@@ -710,7 +776,7 @@ security_menu() {
         need_root || { pause; continue; }
         mkdir -p "${BACKUP_DIR}/ssh"
         cp -a /etc/ssh/sshd_config "${BACKUP_DIR}/ssh/sshd_config.$(date +%Y%m%d-%H%M%S).bak"
-        if sshd -t; then
+        if { have sshd || { warn "SSH server is not installed."; false; }; } && sshd -t; then
           success "SSH config syntax is valid. Backup saved in ${BACKUP_DIR}/ssh."
         else
           error "SSH config syntax check failed."
@@ -748,6 +814,7 @@ install_wings_binary() {
 }
 
 wings_setup_service() {
+  need_systemd || return 1
   need_root || return 1
   if [[ ! -x "$WINGS_BIN" ]]; then
     warn "Install Wings binary first (option 1)."
@@ -809,16 +876,16 @@ wings_menu() {
     item 10 "Uninstall Wings service and binary"
     item 0 "Back"
     line
-    read -r -p "Select: " c
+    read -r -p "Select: " c || return 0
     case "$c" in
       1) run_action install_wings_binary; pause ;;
       2) run_action install_docker; pause ;;
       3) run_action wings_setup_service; pause ;;
-      4) systemctl start wings || true; pause ;;
-      5) systemctl stop wings || true; pause ;;
-      6) systemctl restart wings || true; pause ;;
-      7) systemctl status wings --no-pager || true; pause ;;
-      8) journalctl -u wings -n 100 --no-pager || true; pause ;;
+      4) if need_systemd; then systemctl start wings || true; fi; pause ;;
+      5) if need_systemd; then systemctl stop wings || true; fi; pause ;;
+      6) if need_systemd; then systemctl restart wings || true; fi; pause ;;
+      7) if need_systemd; then systemctl status wings --no-pager || true; fi; pause ;;
+      8) if need_systemd; then journalctl -u wings -n 100 --no-pager || true; fi; pause ;;
       9) if [[ -s "$WINGS_CONFIG" ]]; then success "Config file exists: ${WINGS_CONFIG}"; else warn "Missing or empty: ${WINGS_CONFIG}"; fi; pause ;;
       10)
         warn "This removes the Wings service and binary (not your containers or Panel data)."
@@ -915,7 +982,7 @@ backup_restore() {
   fi
 
   tar -xzpf "$archive" -C / || { error "Restore failed."; return 1; }
-  systemctl daemon-reload
+  if has_systemd; then systemctl daemon-reload; fi
   success "Restore completed."
 }
 
@@ -929,7 +996,7 @@ backup_menu() {
     item 4 "Show backup directory size"
     item 0 "Back"
     line
-    read -r -p "Select: " c
+    read -r -p "Select: " c || return 0
     case "$c" in
       1) run_action backup_create; pause ;;
       2) ls -lh "$BACKUP_DIR" 2>/dev/null || warn "Backup directory is empty."; pause ;;
@@ -982,7 +1049,27 @@ installed_overview() {
   line
 }
 
+need_systemd() {
+  has_systemd && return 0
+  warn "This needs systemd, which this server does not have."
+  return 1
+}
+
+service_menu_basic() {
+  local svc a
+  service --status-all 2>/dev/null || true
+  read -r -p "Service name (Enter to go back): " svc || return 0
+  [[ -n "$svc" ]] || return 0
+  valid_name "$svc" || { error "Invalid name."; return 1; }
+  read -r -p "Action (status/start/stop/restart): " a || return 0
+  case "$a" in
+    status|start|stop|restart) service "$svc" "$a" ;;
+    *) warn "Invalid selection." ;;
+  esac
+}
+
 service_menu() {
+  has_systemd || { run_action service_menu_basic; pause; return 0; }
   while true; do
     banner
     echo "${BOLD}SERVICE MANAGER${RESET}"
@@ -995,7 +1082,7 @@ service_menu() {
     item 7 "Disable service at boot"
     item 0 "Back"
     line
-    read -r -p "Select: " c
+    read -r -p "Select: " c || return 0
     case "$c" in
       1) systemctl list-units --type=service --state=running --no-pager; pause ;;
       2|3|4|5|6|7)
@@ -1027,8 +1114,13 @@ system_cleanup() {
   need_root || return 1
   warn "Removes cached APT packages and unused dependencies (keeps user files intact)."
   ask_yes_no "Run apt cleanup?" || return 0
-  apt-get autoremove -y
-  apt-get clean
+  case "$(pm)" in
+    apt-get) apt-get autoremove -y && apt-get clean ;;
+    dnf|yum) "$(pm)" autoremove -y; "$(pm)" clean all ;;
+    pacman) pacman -Sc --noconfirm ;;
+    zypper) zypper clean ;;
+    apk) apk cache clean 2>/dev/null || true ;;
+  esac
   success "Package cleanup completed."
 }
 
@@ -1056,7 +1148,7 @@ utilities_menu() {
     item 4 "Nano / Vim $(badge_cmd vim)"
     item 0 "Back"
     line
-    read -r -p "Select: " c
+    read -r -p "Select: " c || return 0
     case "$c" in
       1) run_action install_fastfetch; pause ;;
       2) run_action install_monitor; pause ;;
@@ -1074,6 +1166,30 @@ PANEL_DIR="/var/www/pterodactyl"
 latest_v1() {
   curl -fsSL "https://api.github.com/repos/pterodactyl/$1/releases?per_page=100" |
     jq -r '[.[] | select((.prerelease|not) and (.tag_name|startswith("v1."))) | .tag_name][0] // empty'
+}
+
+PTEROQ_PID="/run/gamer-pteroq.pid"
+PTEROQ_RUNNER="/usr/local/bin/gamer-pteroq-run"
+
+# Start services with systemd, or with "service" in containers.
+svc_up() {
+  local n
+  for n in "$@"; do
+    if has_systemd; then
+      systemctl enable "$n" && systemctl restart "$n" || return 1
+    else
+      if have rc-service; then rc-service "$n" restart || return 1
+      else service "$n" restart || return 1; fi
+    fi
+  done
+}
+
+pteroq_stop() {
+  local pid
+  pid="$(cat "$PTEROQ_PID" 2>/dev/null)"
+  [[ -n "$pid" ]] && grep -q "${PTEROQ_RUNNER##*/}" "/proc/${pid}/cmdline" 2>/dev/null &&
+    kill -- "-${pid}" 2>/dev/null
+  rm -f "$PTEROQ_PID"
 }
 
 panel_packages() {
@@ -1096,7 +1212,7 @@ panel_packages() {
   local e
   for e in common cli gd mysql mbstring bcmath xml fpm curl zip; do pkgs+=("php${PHP_VER}-${e}"); done
   apt_install "${pkgs[@]}" || return 1
-  systemctl enable --now mariadb redis-server nginx cron "php${PHP_VER}-fpm"
+  svc_up mariadb redis-server nginx cron "php${PHP_VER}-fpm"
 }
 
 install_composer() {
@@ -1150,21 +1266,35 @@ UNIT
   if ! crontab -l 2>/dev/null | grep "${PANEL_DIR}/artisan" >/dev/null; then
     { crontab -l 2>/dev/null; echo "$job"; } | crontab -
   fi
-  systemctl daemon-reload
-  systemctl enable pteroq && systemctl restart pteroq
+  if has_systemd; then
+    systemctl daemon-reload
+    systemctl enable pteroq && systemctl restart pteroq
+    return
+  fi
+  pteroq_stop
+  cat > "$PTEROQ_RUNNER" <<RUN
+#!/usr/bin/env bash
+while true; do
+  runuser -u www-data -- /usr/bin/php${PHP_VER} ${PANEL_DIR}/artisan queue:work --queue=high,standard,low --sleep=3 --tries=3
+  sleep 5
+done
+RUN
+  chmod 755 "$PTEROQ_RUNNER"
+  setsid bash "$PTEROQ_RUNNER" </dev/null >>"$LOG_FILE" 2>&1 &
+  echo $! > "$PTEROQ_PID"
 }
 
 panel_repair() {
   PHP_VER="$(php -r 'echo PHP_MAJOR_VERSION.".".PHP_MINOR_VERSION;' 2>/dev/null)"
   [[ "$PHP_VER" =~ ^8\.[23]$ ]] || PHP_VER="8.3"
-  have "php${PHP_VER}" || { error "PHP ${PHP_VER} was not found."; return 1; }
   info "Panel found. Repairing it (your data and key are kept)."
+  spin "Starting services" svc_up mariadb redis-server nginx cron "php${PHP_VER}-fpm" &&
   spin "Checking Composer" install_composer &&
   spin "Repairing panel files" panel_composer &&
   spin "Clearing cache" panel_art optimize:clear &&
   spin "Updating database" panel_art migrate --seed --force &&
   spin "Restarting services" panel_services &&
-  spin "Restarting web server" systemctl restart "php${PHP_VER}-fpm" nginx ||
+  spin "Restarting web server" svc_up "php${PHP_VER}-fpm" nginx ||
     { error "Repair failed. See ${LOG_FILE}"; return 1; }
   success "Panel repaired."
 }
@@ -1198,25 +1328,33 @@ server {
 }
 CONF
   ln -sf /etc/nginx/sites-available/pterodactyl.conf /etc/nginx/sites-enabled/pterodactyl.conf
-  nginx -t && systemctl reload nginx
+  nginx -t && svc_up nginx
 }
 
 pterodactyl_install() {
   need_root || return 1
+  need_apt || return 1
   local marker="${STATE_DIR}/panel.installing"
   if [[ -f "${PANEL_DIR}/.env" && ! -f "$marker" ]]; then
-    panel_repair
-    return
+    if have php && [[ -f "${PANEL_DIR}/artisan" ]]; then
+      panel_repair
+      return
+    fi
+    warn "Old panel files found, but the panel is incomplete."
+    ask_yes_no "Run a full install? Your .env is backed up and its key kept." || return 0
+    cp -a "${PANEL_DIR}/.env" "${BACKUP_DIR}/panel-env-$(date +%Y%m%d-%H%M%S).bak" || return 1
   fi
 
-  local domain email tz ssl=0 scheme="http" pass
+  local domain email tz ssl=0 scheme="http" pass tunnel=0
   read -r -p "Panel domain (example: panel.example.com): " domain
   valid_domain "$domain" || { error "Invalid domain."; return 1; }
   read -r -p "Your email: " email
   [[ "$email" == *@*.* ]] || { error "Invalid email."; return 1; }
   read -r -p "Timezone [Asia/Kolkata]: " tz
   tz="${tz:-Asia/Kolkata}"
-  if ask_yes_no "Add free SSL (domain must point here; accepts Let's Encrypt terms)?"; then
+  if ask_yes_no "Will this domain go through Cloudflare Tunnel?"; then
+    tunnel=1; scheme="https"
+  elif ask_yes_no "Add free SSL (domain must point here; accepts Let's Encrypt terms)?"; then
     ssl=1; scheme="https"
   fi
 
@@ -1252,6 +1390,11 @@ SQL
     --database=panel --username=pterodactyl --password="$pass" &&
   spin "Creating tables" panel_art migrate --seed --force || { error "See ${LOG_FILE}"; return 1; }
 
+  if ((tunnel)); then
+    sed -i '/^TRUSTED_PROXIES=/d' "${PANEL_DIR}/.env"
+    printf '\nTRUSTED_PROXIES=127.0.0.1\n' >> "${PANEL_DIR}/.env"
+  fi
+
   echo; info "Create your admin account:"
   panel_art p:user:make || warn "Admin not created. Later run: php ${PANEL_DIR}/artisan p:user:make"
 
@@ -1266,6 +1409,8 @@ SQL
 
   rm -f "$marker"
   success "Panel ready: ${scheme}://${domain}"
+  ((tunnel)) && info "In Cloudflare, point ${domain} to http://localhost:80"
+  has_systemd || warn "No systemd: after a reboot, run Install / Fix again to start the panel."
   warn "Save APP_KEY from ${PANEL_DIR}/.env somewhere safe."
 }
 
@@ -1304,7 +1449,8 @@ pterodactyl_uninstall() {
     fi
   fi
 
-  systemctl disable --now pteroq 2>/dev/null || true
+  if has_systemd; then systemctl disable --now pteroq 2>/dev/null || true
+  else pteroq_stop; rm -f "$PTEROQ_RUNNER"; fi
   rm -f "${SYSTEMD_DIR}/pteroq.service" \
         /etc/nginx/sites-enabled/pterodactyl.conf /etc/nginx/sites-available/pterodactyl.conf
   for u in root www-data; do
@@ -1313,8 +1459,8 @@ pterodactyl_uninstall() {
     fi
   done
   rm -rf "$dir"
-  systemctl daemon-reload
-  systemctl reload nginx 2>/dev/null || true
+  if has_systemd; then systemctl daemon-reload; fi
+  svc_up nginx >>"$LOG_FILE" 2>&1 || true
   success "Panel removed. Backup saved in ${bak}"
   info "Nginx, PHP, MariaDB and Wings are still installed."
 }
@@ -1323,6 +1469,7 @@ pterodactyl_uninstall() {
 
 nginx_ssl_setup() {
   need_root || return 1
+  need_apt || return 1
   local domain email port conf
   read -r -p "Domain (example: panel.example.com): " domain
   valid_domain "$domain" || { error "Invalid domain."; return 1; }
@@ -1371,7 +1518,7 @@ EOF
     ufw allow 80/tcp >/dev/null
     ufw allow 443/tcp >/dev/null
   fi
-  systemctl enable --now nginx && systemctl reload nginx || { error "Nginx failed to start."; return 1; }
+  svc_up nginx || { error "Nginx failed to start."; return 1; }
   spin "Getting free SSL certificate" certbot --nginx -d "$domain" -m "$email" \
     --agree-tos --redirect --non-interactive ||
     { error "SSL failed. Check DNS and ports 80/443. Log: ${LOG_FILE}"; return 1; }
@@ -1389,6 +1536,7 @@ install_node() {
   read -r -p "Choice [0-4]: " choice
   local major=""
   case "$choice" in
+    [123]) need_apt || return 1 ;;&
     1) major=20 ;;
     2) major=22 ;;
     3) major=24 ;;
@@ -1430,6 +1578,7 @@ install_python() {
 
 install_java() {
   need_root || return 1
+  need_apt || return 1
   echo "Choose Java OpenJDK version:"
   item 1 "Java 17 $(pkg_available openjdk-17-jdk && printf '%s[Available]%s' "$GREEN" "$RESET" || printf '%s[Unavailable]%s' "$DIM" "$RESET")"
   item 2 "Java 21 $(pkg_available openjdk-21-jdk && printf '%s[Available]%s' "$GREEN" "$RESET" || printf '%s[Unavailable]%s' "$DIM" "$RESET")"
