@@ -132,21 +132,251 @@ run_action() {
   return 0
 }
 
-# Status badges
+# ----------------------- Init System & Service Helpers ----------------------
+
+has_systemd() { [[ -d /run/systemd/system ]] && have systemctl; }
+
+init_system() {
+  if has_systemd; then echo "systemd"
+  elif have rc-service && have rc-update; then echo "openrc"
+  elif have service; then echo "sysv"
+  else echo "none"; fi
+}
+
+daemon_runner_path() { printf '/usr/local/bin/gamer-%s-run' "$1"; }
+daemon_ctl_path()    { printf '/usr/local/bin/gamer-%s-ctl' "$1"; }
+daemon_pid_path()    { printf '/run/gamer-%s.pid' "$1"; }
+daemon_log_path()    { printf '%s/%s.log' "$LOG_DIR" "$1"; }
+
+daemon_is_running() {
+  local name="$1" pidfile pid runner
+  pidfile="$(daemon_pid_path "$name")"
+  runner="$(daemon_runner_path "$name")"
+  pid="$(cat "$pidfile" 2>/dev/null)" || return 1
+  [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+  kill -0 "$pid" 2>/dev/null || return 1
+  grep -q "${runner##*/}" "/proc/${pid}/cmdline" 2>/dev/null
+}
+
+daemon_stop() {
+  local name="$1" pidfile pid i
+  pidfile="$(daemon_pid_path "$name")"
+  if daemon_is_running "$name"; then
+    pid="$(cat "$pidfile" 2>/dev/null)"
+    kill -- "-${pid}" 2>/dev/null || kill "$pid" 2>/dev/null || true
+    for ((i = 0; i < 10; i++)); do
+      kill -0 "$pid" 2>/dev/null || break
+      sleep 0.2
+    done
+    kill -9 -- "-${pid}" 2>/dev/null || kill -9 "$pid" 2>/dev/null || true
+  fi
+  rm -f "$pidfile"
+}
+
+daemon_start_bg() {
+  local name="$1" runner pidfile logfile
+  runner="$(daemon_runner_path "$name")"
+  pidfile="$(daemon_pid_path "$name")"
+  logfile="$(daemon_log_path "$name")"
+  [[ -x "$runner" ]] || return 1
+  daemon_stop "$name"
+  mkdir -p "$LOG_DIR" /run
+  : >> "$logfile"
+  setsid bash "$runner" </dev/null >>"$logfile" 2>&1 &
+  echo $! > "$pidfile"
+  sleep 0.3
+  daemon_is_running "$name"
+}
+
+# Register non-systemd service control script + boot auto-start (OpenRC or @reboot cron).
+daemon_setup_ctl() {
+  local name="$1" ctl runner pidfile logfile init_sys
+  ctl="$(daemon_ctl_path "$name")"
+  runner="$(daemon_runner_path "$name")"
+  pidfile="$(daemon_pid_path "$name")"
+  logfile="$(daemon_log_path "$name")"
+  init_sys="$(init_system)"
+
+  cat > "$ctl" <<EOF
+#!/usr/bin/env bash
+case "\${1:-}" in
+  start)
+    if [[ -f "${pidfile}" ]] && kill -0 "\$(cat "${pidfile}" 2>/dev/null)" 2>/dev/null; then
+      exit 0
+    fi
+    mkdir -p "${LOG_DIR}" /run
+    setsid bash "${runner}" </dev/null >>"${logfile}" 2>&1 &
+    echo \$! > "${pidfile}"
+    ;;
+  stop)
+    if [[ -f "${pidfile}" ]]; then
+      pid="\$(cat "${pidfile}" 2>/dev/null)"
+      [[ -n "\$pid" ]] && kill -- "-\${pid}" 2>/dev/null || true
+      rm -f "${pidfile}"
+    fi
+    ;;
+  restart)
+    "\$0" stop
+    sleep 1
+    "\$0" start
+    ;;
+  status)
+    if [[ -f "${pidfile}" ]] && kill -0 "\$(cat "${pidfile}" 2>/dev/null)" 2>/dev/null; then
+      echo "${name} is running (pid \$(cat "${pidfile}"))"
+      exit 0
+    fi
+    echo "${name} is stopped"
+    exit 3
+    ;;
+  *)
+    echo "Usage: \$0 {start|stop|restart|status}"
+    exit 1
+    ;;
+esac
+EOF
+  chmod 755 "$ctl"
+
+  if [[ "$init_sys" == openrc ]]; then
+    cat > "/etc/init.d/${name}" <<EOF
+#!/sbin/openrc-run
+description="Gamer_Aditya managed ${name}"
+command="${ctl}"
+command_args="start"
+pidfile="${pidfile}"
+depend() { need net; }
+stop() { "${ctl}" stop; }
+EOF
+    chmod 755 "/etc/init.d/${name}"
+    rc-update add "$name" default >>"$LOG_FILE" 2>&1 || true
+  elif have crontab; then
+    local job="@reboot ${ctl} start"
+    if ! crontab -l 2>/dev/null | grep -Fq "$ctl"; then
+      { crontab -l 2>/dev/null; echo "$job"; } | crontab - 2>/dev/null || true
+    fi
+    have service && service cron start >>"$LOG_FILE" 2>&1 || true
+  fi
+}
+
+daemon_remove_ctl() {
+  local name="$1" ctl runner pidfile
+  ctl="$(daemon_ctl_path "$name")"
+  runner="$(daemon_runner_path "$name")"
+  pidfile="$(daemon_pid_path "$name")"
+  daemon_stop "$name"
+  if [[ "$(init_system)" == openrc && -f "/etc/init.d/${name}" ]]; then
+    rc-update del "$name" default >>"$LOG_FILE" 2>&1 || true
+    rm -f "/etc/init.d/${name}"
+  fi
+  if have crontab && crontab -l 2>/dev/null | grep -Fq "$ctl"; then
+    crontab -l 2>/dev/null | grep -Fv "$ctl" | crontab - 2>/dev/null || true
+  fi
+  rm -f "$ctl" "$runner" "$pidfile"
+}
+
+svc_is_active() {
+  local name="${1%.service}"
+  if has_systemd; then
+    systemctl is-active --quiet "${name}.service" 2>/dev/null
+    return $?
+  fi
+  case "$name" in
+    cloudflared|wings|pteroq)
+      daemon_is_running "$name" && return 0
+      ;;
+  esac
+  case "$(init_system)" in
+    openrc) rc-service "$name" status >/dev/null 2>&1 ;;
+    sysv)
+      service "$name" status >/dev/null 2>&1 && return 0
+      pgrep -x "$name" >/dev/null 2>&1
+      ;;
+    *) pgrep -x "$name" >/dev/null 2>&1 ;;
+  esac
+}
+
+svc_exists() {
+  local name="${1%.service}"
+  if has_systemd; then
+    systemctl list-unit-files "${name}.service" --no-legend 2>/dev/null | grep -q "^${name}\.service"
+    return $?
+  fi
+  case "$name" in
+    cloudflared|wings|pteroq)
+      [[ -x "$(daemon_runner_path "$name")" ]] && return 0
+      ;;
+  esac
+  [[ -e "/etc/init.d/${name}" ]]
+}
+
+# Start services with systemd, OpenRC, or SysVinit (+ enable auto-start).
+svc_start() {
+  local n init_sys
+  init_sys="$(init_system)"
+  for n in "$@"; do
+    case "$init_sys" in
+      systemd)
+        systemctl enable "$n" >>"$LOG_FILE" 2>&1 || true
+        systemctl restart "$n" || return 1
+        ;;
+      openrc)
+        rc-update add "$n" default >>"$LOG_FILE" 2>&1 || true
+        rc-service "$n" restart || return 1
+        ;;
+      sysv)
+        have update-rc.d && update-rc.d "$n" defaults >>"$LOG_FILE" 2>&1 || true
+        service "$n" restart || service "$n" start || return 1
+        ;;
+      *)
+        return 1
+        ;;
+    esac
+  done
+}
+
+# Status badges (only show when actually installed)
+app_version() {
+  local v=""
+  case "$1" in
+    cloudflared) v="$(cloudflared --version 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i~/^[0-9]+\.[0-9]+/){print $i; exit}}')" ;;
+    docker)      v="$(docker --version 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i~/^[0-9]+\./){gsub(/,/, "", $i); print $i; exit}}')" ;;
+    wings)       v="$("$WINGS_BIN" --version 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i~/^v?[0-9]+\./){print $i; exit}}')" ;;
+    nginx)       v="$(nginx -v 2>&1 | sed -n 's/.*nginx\///p' | awk '{print $1}')" ;;
+    mariadb)     v="$( (mariadbd --version 2>/dev/null || mysql --version 2>/dev/null) | awk '{for(i=1;i<=NF;i++) if($i~/^[0-9]+\.[0-9]+/){gsub(/[,-].*/, "", $i); print $i; exit}}')" ;;
+    redis-server) v="$(redis-server --version 2>/dev/null | sed -n 's/.*v=\([^ ]*\).*/\1/p')" ;;
+    php)         v="$(php -r 'echo PHP_VERSION;' 2>/dev/null)" ;;
+    certbot)     v="$(certbot --version 2>/dev/null | awk '{print $2}')" ;;
+    ufw)         v="$(ufw --version 2>/dev/null | awk 'NR==1{print $2}')" ;;
+    fail2ban)    v="$(fail2ban-client --version 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i~/^[0-9]+\./){print $i; exit}}')" ;;
+    node)        v="$(node -v 2>/dev/null)" ;;
+    python3)     v="$(python3 --version 2>/dev/null | awk '{print $2}')" ;;
+    java)        v="$(java -version 2>&1 | awk -F'"' 'NR==1{print $2}')" ;;
+    fastfetch)   v="$(fastfetch --version 2>/dev/null | awk '{print $2}')" ;;
+    btop)        v="$(btop --version 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i~/^[0-9]+\./){print $i; exit}}')" ;;
+    htop)        v="$(htop --version 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i~/^[0-9]+\./){print $i; exit}}')" ;;
+    git)         v="$(git --version 2>/dev/null | awk '{print $3}')" ;;
+    gh)          v="$(gh --version 2>/dev/null | awk 'NR==1{print $3}')" ;;
+    nano)        v="$(nano --version 2>/dev/null | awk 'NR==1{for(i=1;i<=NF;i++) if($i~/^[0-9]+\./){print $i; exit}}')" ;;
+    vim)         v="$(vim --version 2>/dev/null | awk 'NR==1{for(i=1;i<=NF;i++) if($i~/^[0-9]+\.[0-9]+/){print $i; exit}}')" ;;
+  esac
+  printf '%s' "$v"
+}
+
 badge_cmd() {
-  if have "$1"; then printf '%s● installed%s' "$GREEN" "$RESET"
-  else printf '%s○ not installed%s' "$DIM" "$RESET"; fi
+  local cmd="$1" app="${2:-$1}" ver=""
+  have "$cmd" || return 0
+  ver="$(app_version "$app")"
+  if [[ -n "$ver" ]]; then
+    printf '%s● %s%s' "$GREEN" "$ver" "$RESET"
+  else
+    printf '%s● installed%s' "$GREEN" "$RESET"
+  fi
 }
 
 badge_service() {
   local unit="$1"
-  if [[ "$unit" == cloudflared.service && ! -d /run/systemd/system ]]; then
-    cf_running && printf '%s▶ running%s' "$GREEN" "$RESET"
-    return 0
-  fi
-  if systemctl is-active --quiet "$unit" 2>/dev/null; then
+  if svc_is_active "$unit"; then
     printf '%s▶ running%s' "$GREEN" "$RESET"
-  elif systemctl list-unit-files "$unit" --no-legend 2>/dev/null | grep -q "^${unit}"; then
+  elif svc_exists "$unit"; then
     printf '%s■ stopped%s' "$YELLOW" "$RESET"
   fi
 }
@@ -439,11 +669,22 @@ install_editors() {
 install_docker() {
   need_root || return 1
   need_apt || return 1
+  if [[ "$OS_ID" != ubuntu && "$OS_ID" != debian ]]; then
+    error "Docker repo auto-setup supports Ubuntu and Debian only (detected: ${OS_ID})."
+    return 1
+  fi
   info "Installing Docker Engine from Docker's official APT repository..."
   apt_install ca-certificates curl gnupg || return 1
   install -m 0755 -d /etc/apt/keyrings
-  curl -fsSL "https://download.docker.com/linux/${OS_ID}/gpg" |
-    gpg --dearmor --yes -o /etc/apt/keyrings/docker.gpg || { error "Failed to fetch Docker GPG key."; return 1; }
+  local tmp_gpg
+  tmp_gpg="$(mktemp)"
+  if ! curl -fsSL --retry 3 --connect-timeout 20 "https://download.docker.com/linux/${OS_ID}/gpg" -o "$tmp_gpg"; then
+    rm -f "$tmp_gpg"
+    error "Failed to fetch Docker GPG key."
+    return 1
+  fi
+  gpg --dearmor --yes -o /etc/apt/keyrings/docker.gpg < "$tmp_gpg" || { rm -f "$tmp_gpg"; error "Failed to import Docker GPG key."; return 1; }
+  rm -f "$tmp_gpg"
   chmod a+r /etc/apt/keyrings/docker.gpg
 
   local suite
@@ -516,29 +757,17 @@ cloudflared_package_install() {
 
 CF_SERVICE="${SYSTEMD_DIR}/cloudflared.service"
 CF_ENV="/etc/cloudflared/token.env"
+CF_LOG="$(daemon_log_path cloudflared)"
 
-CF_RUNNER="/usr/local/bin/gamer-cf-run"
-CF_PID="/run/gamer-cloudflared.pid"
-CF_LOG="${LOG_DIR}/cloudflared.log"
+cf_running() { daemon_is_running cloudflared; }
+cf_stop() { daemon_stop cloudflared; }
 
-has_systemd() { [[ -d /run/systemd/system ]]; }
-
-cf_running() {
-  local pid
-  pid="$(cat "$CF_PID" 2>/dev/null)" && [[ -n "$pid" ]] &&
-    grep -q "${CF_RUNNER##*/}" "/proc/${pid}/cmdline" 2>/dev/null
-}
-
-cf_stop() {
-  cf_running && kill -- "-$(cat "$CF_PID")" 2>/dev/null
-  rm -f "$CF_PID"
-}
-
-# No systemd (containers): a small loop restarts cloudflared if it exits.
+# No systemd (containers / LXC): supervised background loop + boot auto-start.
 cf_try_nosystemd() {
-  local i
+  local i runner
+  runner="$(daemon_runner_path cloudflared)"
   cf_stop
-  cat > "$CF_RUNNER" <<EOF
+  cat > "$runner" <<EOF
 #!/usr/bin/env bash
 set -a; . "${CF_ENV}"; set +a
 while true; do
@@ -546,12 +775,12 @@ while true; do
   sleep 5
 done
 EOF
-  chmod 700 "$CF_RUNNER"
+  chmod 700 "$runner"
   : > "$CF_LOG"
-  setsid bash "$CF_RUNNER" </dev/null >>"$CF_LOG" 2>&1 &
-  echo $! > "$CF_PID"
+  daemon_setup_ctl cloudflared
+  daemon_start_bg cloudflared || return 1
   for ((i = 0; i < 30; i++)); do
-    grep -q "Registered tunnel connection" "$CF_LOG" && return 0
+    grep -q "Registered tunnel connection" "$CF_LOG" 2>/dev/null && return 0
     sleep 1
   done
   return 1
@@ -634,7 +863,6 @@ cloudflare_connect() {
   for p in "${protocols[@]}"; do
     if spin "Connecting (${p})" cf_try "$p"; then
       success "Tunnel connected. It restarts and reconnects automatically."
-      has_systemd || warn "No systemd here: after a reboot, connect the tunnel again."
       return 0
     fi
   done
@@ -653,8 +881,8 @@ cloudflare_uninstall() {
     has_systemd && systemctl disable --now "${f##*/}" >>"$LOG_FILE" 2>&1
     rm -f "$f"
   done
-  cf_stop
-  rm -f "$CF_ENV" "$CF_RUNNER"
+  daemon_remove_ctl cloudflared
+  rm -f "$CF_ENV"
   has_systemd && systemctl daemon-reload
   [[ "$(pm)" == apt-get ]] || rm -f /usr/local/bin/cloudflared
   if have dpkg && dpkg -s cloudflared >/dev/null 2>&1; then
@@ -851,7 +1079,6 @@ install_wings_binary() {
 }
 
 wings_setup_service() {
-  need_systemd || return 1
   need_root || return 1
   if [[ ! -x "$WINGS_BIN" ]]; then
     warn "Install Wings binary first (option 1)."
@@ -861,10 +1088,11 @@ wings_setup_service() {
   if [[ ! -s "$WINGS_CONFIG" ]]; then
     warn "Wings config.yml is missing at ${WINGS_CONFIG}."
     echo "Generate node config from your Pterodactyl Panel and save it to ${WINGS_CONFIG}."
-    ask_yes_no "Create systemd service anyway?" || return 0
+    ask_yes_no "Create Wings service anyway?" || return 0
   fi
 
-  cat > "$WINGS_SERVICE" <<'EOF'
+  if has_systemd; then
+    cat > "$WINGS_SERVICE" <<'EOF'
 [Unit]
 Description=Pterodactyl Wings Daemon
 After=docker.service
@@ -887,14 +1115,81 @@ RestartSec=5s
 [Install]
 WantedBy=multi-user.target
 EOF
-  systemctl daemon-reload
-  systemctl enable wings
-  if [[ -s "$WINGS_CONFIG" ]]; then
-    systemctl restart wings || { error "Wings did not start. Check option 8 (logs)."; return 1; }
-    success "Wings systemd service configured and started."
-  else
-    warn "Service enabled but not started because ${WINGS_CONFIG} is missing."
+    systemctl daemon-reload
+    systemctl enable wings >>"$LOG_FILE" 2>&1
+    if [[ -s "$WINGS_CONFIG" ]]; then
+      systemctl restart wings || { error "Wings did not start. Check option 8 (logs)."; return 1; }
+      success "Wings systemd service configured and started."
+    else
+      warn "Service enabled but not started because ${WINGS_CONFIG} is missing."
+    fi
+    return 0
   fi
+
+  local runner
+  runner="$(daemon_runner_path wings)"
+  cat > "$runner" <<EOF
+#!/usr/bin/env bash
+cd /etc/pterodactyl || exit 1
+mkdir -p /run/wings
+while true; do
+  "${WINGS_BIN}"
+  sleep 5
+done
+EOF
+  chmod 755 "$runner"
+  daemon_setup_ctl wings
+  if [[ -s "$WINGS_CONFIG" ]]; then
+    daemon_start_bg wings || { error "Wings did not start. Check option 8 (logs)."; return 1; }
+    success "Wings background service configured and started (auto-start enabled)."
+  else
+    warn "Service configured for auto-start, but not started because ${WINGS_CONFIG} is missing."
+  fi
+}
+
+wings_action() {
+  local act="$1"
+  if has_systemd; then
+    case "$act" in
+      start)   systemctl start wings && success "Wings started." ;;
+      stop)    systemctl stop wings && success "Wings stopped." ;;
+      restart) systemctl restart wings && success "Wings restarted." ;;
+      status)  systemctl status wings --no-pager || true ;;
+      logs)    journalctl -u wings -n 100 --no-pager || true ;;
+    esac
+    return 0
+  fi
+
+  local logf
+  logf="$(daemon_log_path wings)"
+  case "$act" in
+    start)
+      [[ -x "$(daemon_runner_path wings)" ]] || { warn "Configure Wings service first (option 3)."; return 1; }
+      daemon_start_bg wings && success "Wings started." || error "Failed to start Wings."
+      ;;
+    stop)
+      daemon_stop wings
+      success "Wings stopped."
+      ;;
+    restart)
+      [[ -x "$(daemon_runner_path wings)" ]] || { warn "Configure Wings service first (option 3)."; return 1; }
+      daemon_start_bg wings && success "Wings restarted." || error "Failed to restart Wings."
+      ;;
+    status)
+      if daemon_is_running wings; then
+        success "Wings is running (PID $(cat "$(daemon_pid_path wings)" 2>/dev/null))."
+      else
+        warn "Wings is stopped."
+      fi
+      ;;
+    logs)
+      if [[ -f "$logf" ]]; then
+        tail -n 100 "$logf"
+      else
+        warn "No Wings logs found at ${logf}."
+      fi
+      ;;
+  esac
 }
 
 wings_menu() {
@@ -903,7 +1198,7 @@ wings_menu() {
     echo "${BOLD}PTERODACTYL WINGS MANAGER${RESET}  $(badge_cmd wings) $(badge_service wings.service)"
     item 1 "Install / update Wings binary"
     item 2 "Install Docker prerequisite $(badge_cmd docker)"
-    item 3 "Configure / enable Wings systemd service"
+    item 3 "Configure / enable Wings service"
     item 4 "Start Wings"
     item 5 "Stop Wings"
     item 6 "Restart Wings"
@@ -918,16 +1213,17 @@ wings_menu() {
       1) run_action install_wings_binary; pause ;;
       2) run_action install_docker; pause ;;
       3) run_action wings_setup_service; pause ;;
-      4) if need_systemd; then systemctl start wings || true; fi; pause ;;
-      5) if need_systemd; then systemctl stop wings || true; fi; pause ;;
-      6) if need_systemd; then systemctl restart wings || true; fi; pause ;;
-      7) if need_systemd; then systemctl status wings --no-pager || true; fi; pause ;;
-      8) if need_systemd; then journalctl -u wings -n 100 --no-pager || true; fi; pause ;;
+      4) run_action wings_action start; pause ;;
+      5) run_action wings_action stop; pause ;;
+      6) run_action wings_action restart; pause ;;
+      7) run_action wings_action status; pause ;;
+      8) run_action wings_action logs; pause ;;
       9) if [[ -s "$WINGS_CONFIG" ]]; then success "Config file exists: ${WINGS_CONFIG}"; else warn "Missing or empty: ${WINGS_CONFIG}"; fi; pause ;;
       10)
         warn "This removes the Wings service and binary (not your containers or Panel data)."
         if ask_yes_no "Uninstall Wings service and binary?"; then
-          has_systemd && systemctl disable --now wings 2>/dev/null
+          has_systemd && systemctl disable --now wings 2>/dev/null || true
+          daemon_remove_ctl wings
           rm -f "$WINGS_SERVICE" "$WINGS_BIN"
           has_systemd && systemctl daemon-reload
           success "Wings service and binary removed."
@@ -1069,20 +1365,152 @@ vps_diagnostics() {
   { ps -eo pid,comm,%cpu,%mem --sort=-%cpu 2>/dev/null || ps; } | head -n 12
 }
 
+panel_installed_version() {
+  [[ -f "${PANEL_DIR}/artisan" ]] || return 1
+  local v=""
+  if [[ -f "${PANEL_DIR}/config/app.php" ]]; then
+    v="$(sed -n "s/.*'version'[[:space:]]*=>[[:space:]]*'\([^']*\)'.*/\1/p" "${PANEL_DIR}/config/app.php" | head -n 1)"
+  fi
+  if [[ -z "$v" && -f "${PANEL_DIR}/composer.json" ]] && have jq; then
+    v="$(jq -r '.version // empty' "${PANEL_DIR}/composer.json" 2>/dev/null)"
+  fi
+  echo "${v:-installed}"
+}
+
+overview_row() {
+  local name="$1" ver="$2" status="${3:-}"
+  printf '  %-20s %-18s %s\n' "$name" "$ver" "$status"
+}
+
 installed_overview() {
   banner
-  echo "${BOLD}INSTALLED TOOLS & SERVICES OVERVIEW${RESET}"
-  printf ' %-22s %s\n' "cloudflared:"    "$(badge_cmd cloudflared)"
-  printf ' %-22s %s\n' "docker:"         "$(badge_cmd docker) $(badge_service docker.service)"
-  printf ' %-22s %s\n' "wings:"          "$(badge_cmd wings) $(badge_service wings.service)"
-  printf ' %-22s %s\n' "ufw:"            "$(badge_cmd ufw)"
-  printf ' %-22s %s\n' "fail2ban:"       "$(badge_cmd fail2ban-client) $(badge_service fail2ban.service)"
-  printf ' %-22s %s\n' "python3:" "$(badge_cmd python3)"
-  printf ' %-22s %s\n' "node:" "$(badge_cmd node)"
-  printf ' %-22s %s\n' "java:" "$(badge_cmd java)"
-  printf ' %-22s %s\n' "fastfetch:"      "$(badge_cmd fastfetch)"
-  printf ' %-22s %s\n' "btop / htop:"    "$(badge_cmd btop) / $(badge_cmd htop)"
-  printf ' %-22s %s\n' "git / gh:"       "$(badge_cmd git) / $(badge_cmd gh)"
+  echo "${BOLD}INSTALLED SOFTWARE & SERVICES${RESET}"
+  echo "  Init system: $(init_system)"
+  line
+  local count=0 ver st
+
+  if [[ -f "${PANEL_DIR}/artisan" ]]; then
+    ver="$(panel_installed_version)"
+    st="$(badge_service pteroq.service)"
+    [[ -n "$st" ]] || st="${GREEN}● installed${RESET}"
+    overview_row "Pterodactyl Panel" "$ver" "$st"
+    count=$((count + 1))
+  fi
+  if [[ -x "$WINGS_BIN" ]]; then
+    ver="$(app_version wings)"
+    st="$(badge_service wings.service)"
+    [[ -n "$st" ]] || st="${GREEN}● installed${RESET}"
+    overview_row "Pterodactyl Wings" "${ver:-installed}" "$st"
+    count=$((count + 1))
+  fi
+  if have cloudflared; then
+    ver="$(app_version cloudflared)"
+    st="$(badge_service cloudflared.service)"
+    [[ -n "$st" ]] || st="${GREEN}● installed${RESET}"
+    overview_row "cloudflared" "${ver:-installed}" "$st"
+    count=$((count + 1))
+  fi
+  if have docker; then
+    ver="$(app_version docker)"
+    st="$(badge_service docker.service)"
+    [[ -n "$st" ]] || st="${GREEN}● installed${RESET}"
+    overview_row "Docker" "${ver:-installed}" "$st"
+    count=$((count + 1))
+  fi
+  if have nginx; then
+    ver="$(app_version nginx)"
+    st="$(badge_service nginx.service)"
+    [[ -n "$st" ]] || st="${GREEN}● installed${RESET}"
+    overview_row "Nginx" "${ver:-installed}" "$st"
+    count=$((count + 1))
+  fi
+  if have mariadbd || have mysqld || have mysql; then
+    ver="$(app_version mariadb)"
+    st="$(badge_service mariadb.service)"
+    [[ -n "$st" ]] || st="$(badge_service mysql.service)"
+    [[ -n "$st" ]] || st="${GREEN}● installed${RESET}"
+    overview_row "MariaDB / MySQL" "${ver:-installed}" "$st"
+    count=$((count + 1))
+  fi
+  if have redis-server; then
+    ver="$(app_version redis-server)"
+    st="$(badge_service redis-server.service)"
+    [[ -n "$st" ]] || st="${GREEN}● installed${RESET}"
+    overview_row "Redis" "${ver:-installed}" "$st"
+    count=$((count + 1))
+  fi
+  if have php; then
+    ver="$(app_version php)"
+    local pver="${ver%.*}"
+    st="$(badge_service "php${pver}-fpm.service")"
+    [[ -n "$st" ]] || st="${GREEN}● installed${RESET}"
+    overview_row "PHP" "${ver:-installed}" "$st"
+    count=$((count + 1))
+  fi
+  if have certbot; then
+    overview_row "Certbot" "$(app_version certbot)" "${GREEN}● installed${RESET}"
+    count=$((count + 1))
+  fi
+  if have ufw; then
+    if ufw status 2>/dev/null | grep -q "Status: active"; then
+      st="${GREEN}▶ active${RESET}"
+    else
+      st="${YELLOW}■ inactive${RESET}"
+    fi
+    overview_row "UFW" "$(app_version ufw)" "$st"
+    count=$((count + 1))
+  fi
+  if have fail2ban-client; then
+    ver="$(app_version fail2ban)"
+    st="$(badge_service fail2ban.service)"
+    [[ -n "$st" ]] || st="${GREEN}● installed${RESET}"
+    overview_row "Fail2ban" "${ver:-installed}" "$st"
+    count=$((count + 1))
+  fi
+  if have node; then
+    overview_row "Node.js" "$(app_version node)" "${GREEN}● installed${RESET}"
+    count=$((count + 1))
+  fi
+  if have python3; then
+    overview_row "Python" "$(app_version python3)" "${GREEN}● installed${RESET}"
+    count=$((count + 1))
+  fi
+  if have java; then
+    overview_row "Java" "$(app_version java)" "${GREEN}● installed${RESET}"
+    count=$((count + 1))
+  fi
+  if have fastfetch; then
+    overview_row "Fastfetch" "$(app_version fastfetch)" "${GREEN}● installed${RESET}"
+    count=$((count + 1))
+  fi
+  if have btop; then
+    overview_row "btop" "$(app_version btop)" "${GREEN}● installed${RESET}"
+    count=$((count + 1))
+  fi
+  if have htop; then
+    overview_row "htop" "$(app_version htop)" "${GREEN}● installed${RESET}"
+    count=$((count + 1))
+  fi
+  if have git; then
+    overview_row "Git" "$(app_version git)" "${GREEN}● installed${RESET}"
+    count=$((count + 1))
+  fi
+  if have gh; then
+    overview_row "GitHub CLI" "$(app_version gh)" "${GREEN}● installed${RESET}"
+    count=$((count + 1))
+  fi
+  if have nano; then
+    overview_row "Nano" "$(app_version nano)" "${GREEN}● installed${RESET}"
+    count=$((count + 1))
+  fi
+  if have vim; then
+    overview_row "Vim" "$(app_version vim)" "${GREEN}● installed${RESET}"
+    count=$((count + 1))
+  fi
+
+  if ((count == 0)); then
+    info "No managed software is installed yet."
+  fi
   line
 }
 
@@ -1093,15 +1521,38 @@ need_systemd() {
 }
 
 service_menu_basic() {
-  local svc a
-  if have rc-status; then rc-status; else service --status-all 2>/dev/null || true; fi
+  local svc a ctl
+  echo "${BOLD}SERVICE MANAGER (Non-systemd: $(init_system))${RESET}"
+  echo
+  if have rc-status; then
+    rc-status
+  elif have service; then
+    service --status-all 2>/dev/null || true
+  fi
+  local d
+  for d in wings cloudflared pteroq; do
+    if [[ -x "$(daemon_runner_path "$d")" ]]; then
+      printf '  [managed] %-15s %s\n' "$d" "$(badge_service "${d}.service")"
+    fi
+  done
+  echo
   read -r -p "Service name (Enter to go back): " svc || return 0
   [[ -n "$svc" ]] || return 0
   valid_name "$svc" || { error "Invalid name."; return 1; }
   read -r -p "Action (status/start/stop/restart): " a || return 0
   case "$a" in
     status|start|stop|restart)
-      if have rc-service; then rc-service "$svc" "$a"; else service "$svc" "$a"; fi ;;
+      ctl="$(daemon_ctl_path "$svc")"
+      if [[ -x "$ctl" ]]; then
+        "$ctl" "$a"
+      elif have rc-service; then
+        rc-service "$svc" "$a"
+      elif have service; then
+        service "$svc" "$a"
+      else
+        error "No service manager available for ${svc}."
+      fi
+      ;;
     *) warn "Invalid selection." ;;
   esac
 }
@@ -1199,15 +1650,24 @@ utilities_menu() {
 }
 
 PANEL_DIR="/var/www/pterodactyl"
+PANEL_INSTALL_PID="${STATE_DIR}/panel-install.pid"
+PANEL_INSTALL_STATUS="${STATE_DIR}/panel-install.status"
+PANEL_INSTALL_LOG="${LOG_DIR}/panel-install.log"
 
-# Newest stable 1.x release (2.0 has different install steps).
-latest_v1() {
-  curl -fsSL "https://api.github.com/repos/pterodactyl/$1/releases?per_page=100" |
-    jq -r '[.[] | select((.prerelease|not) and (.tag_name|startswith("v1."))) | .tag_name][0] // empty'
+# Newest stable release for a given major version (e.g. 1 or 2).
+latest_release() {
+  local repo="$1" major="${2:-1}"
+  curl -fsSL --retry 3 --connect-timeout 15 "https://api.github.com/repos/pterodactyl/${repo}/releases?per_page=100" |
+    jq -r --arg pfx "v${major}." '[.[] | select((.prerelease|not) and (.tag_name|startswith($pfx))) | .tag_name][0] // empty'
 }
 
-PTEROQ_PID="/run/gamer-pteroq.pid"
-PTEROQ_RUNNER="/usr/local/bin/gamer-pteroq-run"
+latest_release_any() {
+  local repo="$1" major="${2:-2}"
+  curl -fsSL --retry 3 --connect-timeout 15 "https://api.github.com/repos/pterodactyl/${repo}/releases?per_page=100" |
+    jq -r --arg pfx "v${major}." '[.[] | select(.tag_name|startswith($pfx)) | .tag_name][0] // empty'
+}
+
+latest_v1() { latest_release "$1" 1; }
 
 NGINX_DIR="/etc/nginx"
 
@@ -1234,47 +1694,71 @@ svc_up() {
   done
 }
 
-# Start services with systemd, or with "service" in containers.
-svc_start() {
-  local n
-  for n in "$@"; do
-    if has_systemd; then
-      systemctl enable "$n" && systemctl restart "$n" || return 1
-    else
-      if have rc-service; then rc-service "$n" restart || return 1
-      else service "$n" restart || return 1; fi
-    fi
-  done
+pteroq_stop() { daemon_stop pteroq; }
+
+add_sury_php_repo() {
+  local tmp_gpg
+  tmp_gpg="$(mktemp)"
+  if ! curl -fsSL --retry 3 --connect-timeout 20 https://packages.sury.org/php/apt.gpg -o "$tmp_gpg"; then
+    rm -f "$tmp_gpg"
+    return 1
+  fi
+  install -m 0644 "$tmp_gpg" /etc/apt/trusted.gpg.d/sury-php.gpg
+  rm -f "$tmp_gpg"
+  echo "deb https://packages.sury.org/php/ ${OS_CODENAME} main" > /etc/apt/sources.list.d/sury-php.list
+  apt_update
 }
 
-pteroq_stop() {
-  local pid
-  pid="$(cat "$PTEROQ_PID" 2>/dev/null)"
-  [[ -n "$pid" ]] && grep -q "${PTEROQ_RUNNER##*/}" "/proc/${pid}/cmdline" 2>/dev/null &&
-    kill -- "-${pid}" 2>/dev/null
-  rm -f "$PTEROQ_PID"
+panel_php_version() {
+  local panel_major="${1:-1}"
+  if [[ "$panel_major" == "2" ]]; then
+    echo "8.3"
+  elif [[ "${OS_ID}:${OS_VERSION}" == "debian:12" ]]; then
+    echo "8.2"
+  else
+    echo "8.3"
+  fi
 }
 
 panel_packages() {
+  local panel_major="${1:-1}"
   export DEBIAN_FRONTEND=noninteractive
-  PHP_VER="8.3"
+  dpkg --configure -a >>"$LOG_FILE" 2>&1 || true
+  PHP_VER="$(panel_php_version "$panel_major")"
   apt_update || return 1
   case "${OS_ID}:${OS_VERSION}" in
     ubuntu:24.04) ;;
-    debian:12) PHP_VER="8.2" ;;
+    debian:12)
+      if [[ "$panel_major" == "2" ]]; then
+        add_sury_php_repo || return 1
+      fi
+      ;;
     ubuntu:22.04)
       apt_install software-properties-common || return 1
       LC_ALL=C.UTF-8 add-apt-repository -y ppa:ondrej/php && apt_update || return 1 ;;
     debian:13)
-      curl -fsSL https://packages.sury.org/php/apt.gpg -o /etc/apt/trusted.gpg.d/sury-php.gpg || return 1
-      chmod 644 /etc/apt/trusted.gpg.d/sury-php.gpg
-      echo "deb https://packages.sury.org/php/ ${OS_CODENAME} main" > /etc/apt/sources.list.d/sury-php.list
-      apt_update || return 1 ;;
-    *) echo "Unsupported OS for the panel"; return 1 ;;
+      add_sury_php_repo || return 1 ;;
+    *)
+      if [[ "$OS_ID" == ubuntu ]]; then
+        if ! pkg_available "php${PHP_VER}-fpm"; then
+          apt_install software-properties-common || return 1
+          LC_ALL=C.UTF-8 add-apt-repository -y ppa:ondrej/php && apt_update || return 1
+        fi
+      elif [[ "$OS_ID" == debian ]]; then
+        if ! pkg_available "php${PHP_VER}-fpm"; then
+          add_sury_php_repo || return 1
+        fi
+      else
+        echo "Unsupported OS for the panel: ${PRETTY_NAME}"
+        return 1
+      fi
+      ;;
   esac
   local -a pkgs=(mariadb-server nginx redis-server tar unzip git cron certbot python3-certbot-nginx)
+  local -a exts=(common cli gd mysql mbstring bcmath xml fpm curl zip)
+  [[ "$panel_major" == "2" ]] && exts+=(intl)
   local e
-  for e in common cli gd mysql mbstring bcmath xml fpm curl zip; do pkgs+=("php${PHP_VER}-${e}"); done
+  for e in "${exts[@]}"; do pkgs+=("php${PHP_VER}-${e}"); done
   apt_install "${pkgs[@]}" || return 1
 }
 
@@ -1282,8 +1766,8 @@ install_composer() {
   have composer && return 0
   local tmp rc=1
   tmp="$(mktemp)"
-  if curl -fsSL https://getcomposer.org/installer -o "$tmp" &&
-     [[ "$(curl -fsSL https://composer.github.io/installer.sig)" == "$(sha384sum "$tmp" | cut -d' ' -f1)" ]]; then
+  if curl -fsSL --retry 3 --connect-timeout 20 https://getcomposer.org/installer -o "$tmp" &&
+     [[ "$(curl -fsSL --retry 3 --connect-timeout 20 https://composer.github.io/installer.sig)" == "$(sha384sum "$tmp" | cut -d' ' -f1)" ]]; then
     "php${PHP_VER}" "$tmp" --install-dir=/usr/local/bin --filename=composer && rc=0
   fi
   rm -f "$tmp"
@@ -1291,12 +1775,15 @@ install_composer() {
 }
 
 panel_download() {
-  local tag
-  tag="$(latest_v1 panel)"
+  local tag="${1:-}"
+  [[ -n "$tag" ]] || tag="$(latest_release panel "${PANEL_MAJOR:-1}")"
   [[ -n "$tag" ]] || return 1
   mkdir -p "$PANEL_DIR" && cd "$PANEL_DIR" || return 1
-  curl -fL --retry 3 -o panel.tar.gz "https://github.com/pterodactyl/panel/releases/download/${tag}/panel.tar.gz" &&
-    tar -xzf panel.tar.gz && rm -f panel.tar.gz && chmod -R 755 storage/* bootstrap/cache/
+  curl -fL --retry 3 --retry-delay 2 --connect-timeout 20 -o panel.tar.gz \
+    "https://github.com/pterodactyl/panel/releases/download/${tag}/panel.tar.gz" &&
+    tar -xzf panel.tar.gz && rm -f panel.tar.gz &&
+    [[ -f "${PANEL_DIR}/artisan" ]] &&
+    chmod -R 755 storage/* bootstrap/cache/
 }
 
 panel_composer() {
@@ -1308,7 +1795,8 @@ panel_art() { "php${PHP_VER}" "${PANEL_DIR}/artisan" "$@"; }
 
 panel_services() {
   chown -R www-data:www-data "$PANEL_DIR"
-  cat > "${SYSTEMD_DIR}/pteroq.service" <<UNIT
+  if [[ -d "$SYSTEMD_DIR" ]]; then
+    cat > "${SYSTEMD_DIR}/pteroq.service" <<UNIT
 [Unit]
 Description=Pterodactyl Queue Worker
 After=redis-server.service
@@ -1325,32 +1813,36 @@ RestartSec=5s
 [Install]
 WantedBy=multi-user.target
 UNIT
+  fi
   local job="* * * * * php${PHP_VER} ${PANEL_DIR}/artisan schedule:run >> /dev/null 2>&1"
-  if ! crontab -l 2>/dev/null | grep "${PANEL_DIR}/artisan" >/dev/null; then
-    { crontab -l 2>/dev/null; echo "$job"; } | crontab -
+  if have crontab && ! crontab -u www-data -l 2>/dev/null | grep -Fq "${PANEL_DIR}/artisan"; then
+    { crontab -u www-data -l 2>/dev/null; echo "$job"; } | crontab -u www-data -
   fi
   if has_systemd; then
     systemctl daemon-reload
-    systemctl enable pteroq && systemctl restart pteroq
+    systemctl enable pteroq >>"$LOG_FILE" 2>&1
+    systemctl restart pteroq
     return
   fi
-  pteroq_stop
-  cat > "$PTEROQ_RUNNER" <<RUN
+  local runner
+  runner="$(daemon_runner_path pteroq)"
+  daemon_stop pteroq
+  cat > "$runner" <<RUN
 #!/usr/bin/env bash
 while true; do
   runuser -u www-data -- /usr/bin/php${PHP_VER} ${PANEL_DIR}/artisan queue:work --queue=high,standard,low --sleep=3 --tries=3
   sleep 5
 done
 RUN
-  chmod 755 "$PTEROQ_RUNNER"
-  setsid bash "$PTEROQ_RUNNER" </dev/null >>"$LOG_FILE" 2>&1 &
-  echo $! > "$PTEROQ_PID"
+  chmod 755 "$runner"
+  daemon_setup_ctl pteroq
+  daemon_start_bg pteroq
 }
 
 panel_repair() {
   PHP_VER="$(php -r 'echo PHP_MAJOR_VERSION.".".PHP_MINOR_VERSION;' 2>/dev/null)"
-  [[ "$PHP_VER" =~ ^8\.[23]$ ]] || PHP_VER="8.3"
-  info "Panel found. Repairing it (your data and key are kept)."
+  [[ "$PHP_VER" =~ ^8\.[2345]$ ]] || PHP_VER="8.3"
+  info "Panel found ($(panel_installed_version)). Repairing it (your data and key are kept)."
   spin "Starting cron" svc_up cron || warn "Cron did not start."
   spin "Starting services" svc_up mariadb redis-server nginx "php${PHP_VER}-fpm" &&
   spin "Checking Composer" install_composer &&
@@ -1395,9 +1887,175 @@ CONF
   nginx -t && svc_up nginx
 }
 
+panel_install_is_running() {
+  local pid
+  pid="$(cat "$PANEL_INSTALL_PID" 2>/dev/null)" || return 1
+  [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null
+}
+
+panel_install_status_badge() {
+  if panel_install_is_running; then
+    printf '%s⏳ installing in background%s' "$YELLOW" "$RESET"
+  elif [[ -f "$PANEL_INSTALL_STATUS" ]]; then
+    local st
+    st="$(cat "$PANEL_INSTALL_STATUS" 2>/dev/null)"
+    case "$st" in
+      completed) printf '%s✔ last install completed%s' "$GREEN" "$RESET" ;;
+      failed*)   printf '%s✘ last install failed%s' "$RED" "$RESET" ;;
+    esac
+  fi
+}
+
+panel_follow_install() {
+  if [[ ! -f "$PANEL_INSTALL_LOG" ]]; then
+    warn "No installation log found."
+    return 0
+  fi
+  echo "${BOLD}Pterodactyl Installation Log${RESET} (${DIM}Press Ctrl+C to detach without stopping the install${RESET})"
+  line
+  if panel_install_is_running; then
+    trap 'echo; info "Detached from log viewer. Installation continues in background."; trap - INT; return 0' INT
+    tail -n 30 -f "$PANEL_INSTALL_LOG" &
+    local tpid=$!
+    while panel_install_is_running; do
+      sleep 1
+    done
+    sleep 1
+    kill "$tpid" 2>/dev/null || true
+    wait "$tpid" 2>/dev/null || true
+    trap - INT
+    echo
+    if [[ "$(cat "$PANEL_INSTALL_STATUS" 2>/dev/null)" == completed ]]; then
+      success "Background installation finished successfully!"
+    else
+      error "Background installation failed. Review ${PANEL_INSTALL_LOG}."
+    fi
+  else
+    tail -n 50 "$PANEL_INSTALL_LOG"
+  fi
+}
+
+panel_run_install_job() {
+  local bg_mode="${1:-0}"
+  local marker="${STATE_DIR}/panel.installing"
+  local step_fn="spin"
+  if ((bg_mode)); then
+    LOG_FILE="$PANEL_INSTALL_LOG"
+    step_fn="bg_step"
+  fi
+
+  bg_step() {
+    local msg="$1"; shift
+    printf '[%s] ==> %s\n' "$(date '+%F %T')" "$msg" >> "$PANEL_INSTALL_LOG"
+    if "$@" </dev/null >>"$PANEL_INSTALL_LOG" 2>&1; then
+      printf '[%s] [OK] %s\n' "$(date '+%F %T')" "$msg" >> "$PANEL_INSTALL_LOG"
+      return 0
+    else
+      local rc=$?
+      printf '[%s] [FAIL] %s (exit %d)\n' "$(date '+%F %T')" "$msg" "$rc" >> "$PANEL_INSTALL_LOG"
+      return "$rc"
+    fi
+  }
+
+  _panel_install_steps() {
+    "$step_fn" "Installing requirements (Panel v${PANEL_MAJOR})" panel_packages "$PANEL_MAJOR" || { fail_msg="requirements"; return 1; }
+    PHP_VER="$(panel_php_version "$PANEL_MAJOR")"
+
+    local svc
+    for svc in mariadb redis-server nginx "php${PHP_VER}-fpm"; do
+      "$step_fn" "Starting ${svc}" svc_up "$svc" || { fail_msg="${svc}"; return 1; }
+    done
+    "$step_fn" "Starting cron" svc_up cron || warn "Cron did not start: scheduled panel tasks will not run."
+
+    if [[ ! -f "$marker" ]] && [[ -n "$(mysql -N -e 'SHOW TABLES FROM panel' 2>/dev/null)" ]]; then
+      fail_msg="database 'panel' already has data"
+      return 1
+    fi
+    touch "$marker"
+
+    "$step_fn" "Installing Composer" install_composer &&
+    "$step_fn" "Downloading Panel (${PANEL_TAG})" panel_download "$PANEL_TAG" &&
+    "$step_fn" "Installing Panel packages" panel_composer || { fail_msg="panel download/composer"; return 1; }
+
+    local pass
+    pass="$(openssl rand -hex 24)"
+    mysql <<SQL || { fail_msg="database setup"; return 1; }
+CREATE DATABASE IF NOT EXISTS panel;
+CREATE USER IF NOT EXISTS 'pterodactyl'@'127.0.0.1' IDENTIFIED BY '${pass}';
+ALTER USER 'pterodactyl'@'127.0.0.1' IDENTIFIED BY '${pass}';
+GRANT ALL PRIVILEGES ON panel.* TO 'pterodactyl'@'127.0.0.1' WITH GRANT OPTION;
+SQL
+
+    [[ -f "${PANEL_DIR}/.env" ]] || cp "${PANEL_DIR}/.env.example" "${PANEL_DIR}/.env"
+    chmod 640 "${PANEL_DIR}/.env"
+    grep -q '^APP_KEY=base64:' "${PANEL_DIR}/.env" || panel_art key:generate --force >>"$LOG_FILE" 2>&1 || { fail_msg="APP_KEY"; return 1; }
+
+    "$step_fn" "Saving settings" panel_art p:environment:setup -n --author="$P_EMAIL" --url="${P_SCHEME}://${P_DOMAIN}" \
+      --timezone="$P_TZ" --cache=redis --session=redis --queue=redis --settings-ui=true \
+      --redis-host=127.0.0.1 --redis-pass=null --redis-port=6379 &&
+    "$step_fn" "Linking database" panel_art p:environment:database -n --host=127.0.0.1 --port=3306 \
+      --database=panel --username=pterodactyl --password="$pass" &&
+    "$step_fn" "Creating tables" panel_art migrate --seed --force || { fail_msg="artisan setup/migrate"; return 1; }
+
+    if ((P_TUNNEL)); then
+      sed -i '/^TRUSTED_PROXIES=/d' "${PANEL_DIR}/.env"
+      printf '\nTRUSTED_PROXIES=127.0.0.1\n' >> "${PANEL_DIR}/.env"
+    fi
+
+    if [[ -n "${ADMIN_USER:-}" && -n "${ADMIN_PASS:-}" ]]; then
+      "$step_fn" "Creating admin user (${ADMIN_USER})" panel_art p:user:make \
+        --email="$P_EMAIL" --username="$ADMIN_USER" \
+        --name-first="${ADMIN_FIRST:-Admin}" --name-last="${ADMIN_LAST:-User}" \
+        --password="$ADMIN_PASS" --admin=1 --no-interaction ||
+        warn "Admin creation failed. Later run: php${PHP_VER} ${PANEL_DIR}/artisan p:user:make"
+    fi
+
+    "$step_fn" "Starting services" panel_services &&
+    "$step_fn" "Configuring web server" panel_nginx "$P_DOMAIN" || { fail_msg="services/nginx"; return 1; }
+
+    if ((P_SSL)); then
+      "$step_fn" "Getting SSL certificate" certbot --nginx -d "$P_DOMAIN" -m "$P_EMAIL" \
+        --agree-tos --redirect --non-interactive ||
+        warn "SSL failed. Fix DNS, then use 'Nginx + Free SSL' in the menu."
+    fi
+    return 0
+  }
+
+  local fail_msg="" rc=0
+  _panel_install_steps || rc=$?
+  unset ADMIN_PASS
+
+  if ((rc == 0)); then
+    rm -f "$marker"
+    echo "completed" > "$PANEL_INSTALL_STATUS"
+    if ((bg_mode)); then
+      printf '[%s] [DONE] Panel ready: %s://%s\n' "$(date '+%F %T')" "$P_SCHEME" "$P_DOMAIN" >> "$PANEL_INSTALL_LOG"
+    else
+      success "Panel v${PANEL_MAJOR} (${PANEL_TAG}) ready: ${P_SCHEME}://${P_DOMAIN}"
+      ((P_TUNNEL)) && info "In Cloudflare, point ${P_DOMAIN} to http://localhost:80"
+      warn "Save APP_KEY from ${PANEL_DIR}/.env somewhere safe."
+    fi
+    return 0
+  else
+    echo "failed: ${fail_msg:-error}" > "$PANEL_INSTALL_STATUS"
+    if ((bg_mode)); then
+      printf '[%s] [ERROR] Installation failed at: %s\n' "$(date '+%F %T')" "${fail_msg:-unknown}" >> "$PANEL_INSTALL_LOG"
+    else
+      error "Installation failed (${fail_msg:-see log}). See ${LOG_FILE}"
+    fi
+    return 1
+  fi
+}
+
 pterodactyl_install() {
   need_root || return 1
   need_apt || return 1
+  if panel_install_is_running; then
+    warn "A Pterodactyl installation is already running in the background."
+    ask_yes_no "View live installation progress?" && panel_follow_install
+    return 0
+  fi
+
   local marker="${STATE_DIR}/panel.installing"
   if [[ -f "${PANEL_DIR}/.env" && ! -f "$marker" ]]; then
     if have php && [[ -f "${PANEL_DIR}/artisan" ]]; then
@@ -1409,7 +2067,35 @@ pterodactyl_install() {
     cp -a "${PANEL_DIR}/.env" "${BACKUP_DIR}/panel-env-$(date +%Y%m%d-%H%M%S).bak" || return 1
   fi
 
-  local domain email tz ssl=0 scheme="http" pass tunnel=0
+  echo "Choose Pterodactyl Panel version:"
+  item 1 "Panel v1 (Stable 1.x)"
+  item 2 "Panel v2 (Latest 2.x)"
+  item 0 "Cancel"
+  read -r -p "Choice [1]: " vchoice
+  local panel_major="1" panel_tag=""
+  case "${vchoice:-1}" in
+    1) panel_major="1" ;;
+    2) panel_major="2" ;;
+    0) warn "Cancelled."; return 0 ;;
+    *) warn "Invalid selection."; return 1 ;;
+  esac
+
+  info "Checking latest Pterodactyl Panel v${panel_major} release..."
+  panel_tag="$(latest_release panel "$panel_major")"
+  if [[ -z "$panel_tag" && "$panel_major" == "2" ]]; then
+    panel_tag="$(latest_release_any panel 2)"
+    if [[ -n "$panel_tag" ]]; then
+      warn "Only pre-release v2 tag found: ${panel_tag}"
+      ask_yes_no "Install ${panel_tag}?" || return 0
+    fi
+  fi
+  if [[ -z "$panel_tag" ]]; then
+    error "Could not find a Pterodactyl Panel v${panel_major} release on GitHub."
+    return 1
+  fi
+  success "Selected Pterodactyl Panel ${panel_tag}."
+
+  local domain email tz ssl=0 scheme="http" tunnel=0
   ask_value domain "Panel domain (example: panel.example.com)" valid_domain || return 0
   ask_value email "Your email" valid_email || return 0
   ask_value tz "Timezone [Asia/Kolkata]" valid_timezone "Asia/Kolkata" || return 0
@@ -1426,66 +2112,51 @@ pterodactyl_install() {
     ask_yes_no "Continue anyway?" || return 0
   fi
 
-  spin "Installing requirements" panel_packages || { error "See ${LOG_FILE}"; return 1; }
-  PHP_VER="8.3"; [[ "${OS_ID}:${OS_VERSION}" == "debian:12" ]] && PHP_VER="8.2"
-
-  local svc
-  for svc in mariadb redis-server nginx "php${PHP_VER}-fpm"; do
-    spin "Starting ${svc}" svc_up "$svc" || { error "${svc} did not start."; return 1; }
+  local admin_user="" admin_first="Admin" admin_last="User" admin_pass=""
+  echo; info "Admin account details:"
+  ask_value admin_user "Admin username [admin]" valid_name "admin" || return 0
+  ask_value admin_first "First name [Admin]" valid_name "Admin" || return 0
+  ask_value admin_last "Last name [User]" valid_name "User" || return 0
+  while true; do
+    admin_pass="$(read_secret 'Admin password (min 8 chars): ')"
+    if [[ "${#admin_pass}" -ge 8 ]]; then
+      break
+    fi
+    warn "Password must be at least 8 characters."
   done
-  spin "Starting cron" svc_up cron || warn "Cron did not start: scheduled panel tasks will not run."
 
-  if [[ ! -f "$marker" ]] && [[ -n "$(mysql -N -e 'SHOW TABLES FROM panel' 2>/dev/null)" ]]; then
-    error "A database called 'panel' already has data. Nothing was changed."
-    return 1
-  fi
-  touch "$marker"
+  PANEL_MAJOR="$panel_major"
+  PANEL_TAG="$panel_tag"
+  P_DOMAIN="$domain"
+  P_EMAIL="$email"
+  P_TZ="$tz"
+  P_SSL="$ssl"
+  P_SCHEME="$scheme"
+  P_TUNNEL="$tunnel"
+  ADMIN_USER="$admin_user"
+  ADMIN_FIRST="$admin_first"
+  ADMIN_LAST="$admin_last"
+  ADMIN_PASS="$admin_pass"
 
-  spin "Installing Composer" install_composer &&
-  spin "Downloading panel" panel_download &&
-  spin "Installing panel packages" panel_composer || { error "See ${LOG_FILE}"; return 1; }
-
-  pass="$(openssl rand -hex 24)"
-  mysql <<SQL || { error "Database setup failed."; return 1; }
-CREATE DATABASE IF NOT EXISTS panel;
-CREATE USER IF NOT EXISTS 'pterodactyl'@'127.0.0.1' IDENTIFIED BY '${pass}';
-ALTER USER 'pterodactyl'@'127.0.0.1' IDENTIFIED BY '${pass}';
-GRANT ALL PRIVILEGES ON panel.* TO 'pterodactyl'@'127.0.0.1' WITH GRANT OPTION;
-SQL
-
-  [[ -f "${PANEL_DIR}/.env" ]] || cp "${PANEL_DIR}/.env.example" "${PANEL_DIR}/.env"
-  chmod 640 "${PANEL_DIR}/.env"
-  grep -q '^APP_KEY=base64:' "${PANEL_DIR}/.env" || panel_art key:generate --force >>"$LOG_FILE" 2>&1 || return 1
-
-  spin "Saving settings" panel_art p:environment:setup -n --author="$email" --url="${scheme}://${domain}" \
-    --timezone="$tz" --cache=redis --session=redis --queue=redis --settings-ui=true \
-    --redis-host=127.0.0.1 --redis-pass=null --redis-port=6379 &&
-  spin "Linking database" panel_art p:environment:database -n --host=127.0.0.1 --port=3306 \
-    --database=panel --username=pterodactyl --password="$pass" &&
-  spin "Creating tables" panel_art migrate --seed --force || { error "See ${LOG_FILE}"; return 1; }
-
-  if ((tunnel)); then
-    sed -i '/^TRUSTED_PROXIES=/d' "${PANEL_DIR}/.env"
-    printf '\nTRUSTED_PROXIES=127.0.0.1\n' >> "${PANEL_DIR}/.env"
+  if ask_yes_no "Run installation in the background? (Continues safely if SSH disconnects)"; then
+    : > "$PANEL_INSTALL_LOG"
+    echo "running" > "$PANEL_INSTALL_STATUS"
+    (
+      trap '' HUP
+      panel_run_install_job 1
+    ) </dev/null >>"$PANEL_INSTALL_LOG" 2>&1 &
+    local bg_pid=$!
+    echo "$bg_pid" > "$PANEL_INSTALL_PID"
+    disown "$bg_pid" 2>/dev/null || true
+    success "Installation started in background (PID ${bg_pid})."
+    info "Log file: ${PANEL_INSTALL_LOG}"
+    if ask_yes_no "Watch live installation progress now?"; then
+      panel_follow_install
+    fi
+    return 0
   fi
 
-  echo; info "Create your admin account:"
-  panel_art p:user:make || warn "Admin not created. Later run: php ${PANEL_DIR}/artisan p:user:make"
-
-  spin "Starting services" panel_services &&
-  spin "Configuring web server" panel_nginx "$domain" || { error "See ${LOG_FILE}"; return 1; }
-
-  if ((ssl)); then
-    spin "Getting SSL certificate" certbot --nginx -d "$domain" -m "$email" \
-      --agree-tos --redirect --non-interactive ||
-      warn "SSL failed. Fix DNS, then use 'Nginx + Free SSL' in the menu."
-  fi
-
-  rm -f "$marker"
-  success "Panel ready: ${scheme}://${domain}"
-  ((tunnel)) && info "In Cloudflare, point ${domain} to http://localhost:80"
-  has_systemd || warn "No systemd: after a reboot, run Install / Fix again to start the panel."
-  warn "Save APP_KEY from ${PANEL_DIR}/.env somewhere safe."
+  panel_run_install_job 0
 }
 
 
@@ -1524,8 +2195,8 @@ pterodactyl_uninstall() {
     fi
   fi
 
-  if has_systemd; then systemctl disable --now pteroq 2>/dev/null || true
-  else pteroq_stop; rm -f "$PTEROQ_RUNNER"; fi
+  if has_systemd; then systemctl disable --now pteroq 2>/dev/null || true; fi
+  daemon_remove_ctl pteroq
   rm -f "${SYSTEMD_DIR}/pteroq.service" \
         /etc/nginx/sites-enabled/pterodactyl.conf /etc/nginx/sites-available/pterodactyl.conf
   for u in root www-data; do
@@ -1624,8 +2295,15 @@ install_node() {
 
   info "Installing Node.js ${major}.x from NodeSource..."
   install -d -m 0755 /etc/apt/keyrings
-  curl -fsSL "https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key" |
-    gpg --dearmor --yes -o /etc/apt/keyrings/nodesource.gpg || { error "Failed to fetch NodeSource GPG key."; return 1; }
+  local tmp_gpg
+  tmp_gpg="$(mktemp)"
+  if ! curl -fsSL --retry 3 --connect-timeout 20 "https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key" -o "$tmp_gpg"; then
+    rm -f "$tmp_gpg"
+    error "Failed to fetch NodeSource GPG key."
+    return 1
+  fi
+  gpg --dearmor --yes -o /etc/apt/keyrings/nodesource.gpg < "$tmp_gpg" || { rm -f "$tmp_gpg"; error "Failed to import NodeSource GPG key."; return 1; }
+  rm -f "$tmp_gpg"
   chmod 0644 /etc/apt/keyrings/nodesource.gpg
   echo "deb [arch=${ARCH} signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_${major}.x nodistro main" \
     > /etc/apt/sources.list.d/nodesource.list
@@ -1701,10 +2379,21 @@ applications_menu() {
 pterodactyl_menu() {
   while true; do
     banner
-    echo "${BOLD}PTERODACTYL${RESET}"
+    local pver="" pstatus=""
+    if [[ -f "${PANEL_DIR}/artisan" ]]; then
+      pver="${GREEN}● $(panel_installed_version)${RESET}"
+      pstatus="$(badge_service pteroq.service)"
+    fi
+    echo "${BOLD}PTERODACTYL${RESET}  ${pver} ${pstatus}"
+    local ist
+    ist="$(panel_install_status_badge)"
+    [[ -n "$ist" ]] && printf '  %s\n' "$ist"
     section "PANEL"
     item 1 "Install / Fix"
     item 2 "Uninstall"
+    if [[ -f "$PANEL_INSTALL_LOG" ]]; then
+      item 5 "View Install Progress / Log"
+    fi
     section "WINGS"
     item 3 "Wings Manager        $(badge_cmd wings) $(badge_service wings.service)"
     section "SSL"
@@ -1718,6 +2407,7 @@ pterodactyl_menu() {
       2) run_action pterodactyl_uninstall; pause ;;
       3) wings_menu ;;
       4) run_action nginx_ssl_setup; pause ;;
+      5) [[ -f "$PANEL_INSTALL_LOG" ]] && { run_action panel_follow_install; pause; } || { warn "Invalid selection."; pause; } ;;
       0) return 0 ;;
       *) warn "Invalid selection."; pause ;;
     esac
