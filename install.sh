@@ -60,8 +60,39 @@ error()   { printf '%s[x]%s %s\n' "$RED" "$RESET" "$*" >&2; log ERROR "$*"; }
 line()    { printf ' %s%s%s\n' "$DIM" "────────────────────────────────────────────────────" "$RESET"; }
 pause()   { echo; read -r -p "${DIM}Press Enter to continue...${RESET}" _ || true; }
 
+# Throw away extra Enter presses or pasted lines still waiting in the terminal.
+flush_input() {
+  [[ -t 0 ]] || return 0
+  local _junk
+  while read -r -t 0.05 _junk; do :; done
+}
+
+valid_email() { [[ "$1" =~ ^[^[:space:]@]+@[^[:space:]@]+\.[^[:space:]@]+$ ]]; }
+valid_timezone() { [[ "$1" =~ ^[A-Za-z0-9_+/-]+$ ]]; }
+valid_port() { [[ "$1" =~ ^[0-9]{1,5}$ ]] && ((10#$1 >= 1 && 10#$1 <= 65535)); }
+
+# ask_value VARIABLE "Prompt" validator [default]
+# Asks again on blank or wrong input. Type q to cancel.
+ask_value() {
+  local _var="$1" _prompt="$2" _check="$3" _def="${4:-}" _in
+  flush_input
+  while true; do
+    read -r -p "${_prompt}: " _in || return 1
+    _in="${_in//$'\e[200~'/}"; _in="${_in//$'\e[201~'/}"
+    _in="${_in//[[:space:]]/}"
+    [[ "$_check" == valid_domain ]] && { _in="${_in#http://}"; _in="${_in#https://}"; _in="${_in%%/*}"; }
+    [[ -z "$_in" ]] && _in="$_def"
+    [[ -z "$_in" ]] && continue
+    [[ "$_in" == q ]] && return 1
+    "$_check" "$_in" && break
+    warn "That is not valid. Try again, or type q to cancel."
+  done
+  printf -v "$_var" '%s' "$_in"
+}
+
 ask_yes_no() {
   local prompt="$1" answer
+  flush_input
   while true; do
     read -r -p "$prompt [y/N]: " answer || return 1
     case "${answer,,}" in
@@ -1204,6 +1235,7 @@ panel_packages() {
       LC_ALL=C.UTF-8 add-apt-repository -y ppa:ondrej/php && apt_update || return 1 ;;
     debian:13)
       curl -fsSL https://packages.sury.org/php/apt.gpg -o /etc/apt/trusted.gpg.d/sury-php.gpg || return 1
+      chmod 644 /etc/apt/trusted.gpg.d/sury-php.gpg
       echo "deb https://packages.sury.org/php/ ${OS_CODENAME} main" > /etc/apt/sources.list.d/sury-php.list
       apt_update || return 1 ;;
     *) echo "Unsupported OS for the panel"; return 1 ;;
@@ -1346,12 +1378,9 @@ pterodactyl_install() {
   fi
 
   local domain email tz ssl=0 scheme="http" pass tunnel=0
-  read -r -p "Panel domain (example: panel.example.com): " domain
-  valid_domain "$domain" || { error "Invalid domain."; return 1; }
-  read -r -p "Your email: " email
-  [[ "$email" == *@*.* ]] || { error "Invalid email."; return 1; }
-  read -r -p "Timezone [Asia/Kolkata]: " tz
-  tz="${tz:-Asia/Kolkata}"
+  ask_value domain "Panel domain (example: panel.example.com)" valid_domain || return 0
+  ask_value email "Your email" valid_email || return 0
+  ask_value tz "Timezone [Asia/Kolkata]" valid_timezone "Asia/Kolkata" || return 0
   if ask_yes_no "Will this domain go through Cloudflare Tunnel?"; then
     tunnel=1; scheme="https"
   elif ask_yes_no "Add free SSL (domain must point here; accepts Let's Encrypt terms)?"; then
@@ -1471,10 +1500,8 @@ nginx_ssl_setup() {
   need_root || return 1
   need_apt || return 1
   local domain email port conf
-  read -r -p "Domain (example: panel.example.com): " domain
-  valid_domain "$domain" || { error "Invalid domain."; return 1; }
-  read -r -p "Email for SSL notices: " email
-  [[ "$email" == *@*.* ]] || { error "Invalid email."; return 1; }
+  ask_value domain "Domain (example: panel.example.com)" valid_domain || return 0
+  ask_value email "Email for SSL notices" valid_email || return 0
   info "Point the domain's DNS to this server first."
   ask_yes_no "Agree to the Let's Encrypt terms and continue?" || return 0
 
@@ -1483,9 +1510,7 @@ nginx_ssl_setup() {
 
   if ! grep -RqsE "server_name[[:space:]]+([^;]*[[:space:]])?${domain//./\\.}([[:space:]]|;)" \
        /etc/nginx/sites-enabled /etc/nginx/conf.d; then
-    read -r -p "Local app port to serve on this domain (example: 3000): " port
-    [[ "$port" =~ ^[0-9]{1,5}$ ]] && ((10#$port >= 1 && 10#$port <= 65535)) ||
-      { error "Invalid port."; return 1; }
+    ask_value port "Local app port to serve on this domain (example: 3000)" valid_port || return 0
     conf="/etc/nginx/sites-available/${domain}.conf"
     [[ -e "$conf" ]] && { error "${conf} already exists. Check it first."; return 1; }
     cat > "$conf" <<EOF
