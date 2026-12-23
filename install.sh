@@ -8,7 +8,7 @@
 
 set -u
 IFS=$'\n\t'
-umask 077
+umask 022
 
 APP_NAME="Gamer_Aditya"
 APP_VERSION="2.0.0"
@@ -171,6 +171,10 @@ spin() {
   trap - INT
   if ((rc == 0)); then printf '\r\033[K  %s✔%s  %s\n' "$GREEN" "$RESET" "$msg"
   else printf '\r\033[K  %s✘%s  %s\n' "$RED" "$RESET" "$msg"; fi
+  if ((rc != 0)); then
+    printf '  %sLast log lines:%s\n' "$YELLOW" "$RESET"
+    tail -n 12 "$LOG_FILE" 2>/dev/null | sed 's/^/    /'
+  fi
   return "$rc"
 }
 
@@ -219,7 +223,7 @@ detect_os() {
 init_state() {
   need_root || return 1
   mkdir -p "$STATE_DIR" "$BACKUP_DIR" "$LOG_DIR"
-  chmod 700 "$STATE_DIR" "$BACKUP_DIR"
+  chmod 700 "$STATE_DIR" "$BACKUP_DIR" "$LOG_DIR"
   touch "$LOG_FILE"
   chmod 600 "$LOG_FILE"
 }
@@ -302,35 +306,6 @@ pkg_available() {
   [[ "$(pm)" != apt-get ]] || apt-cache show "$1" >/dev/null 2>&1
 }
 
-base_dependencies() {
-  need_root || return 1
-  info "Updating package lists and installing base dependencies..."
-  apt_update || { error "apt-get update failed."; return 1; }
-
-  # Note: software-properties-common is omitted because it was removed in Debian 13.
-  local -a core_pkgs=(
-    ca-certificates curl wget gnupg lsb-release apt-transport-https
-    tar gzip xz-utils unzip jq openssl procps
-    iproute2 dnsutils net-tools lsof
-  )
-  local -a install_list=()
-  local pkg
-  for pkg in "${core_pkgs[@]}"; do
-    if pkg_available "$pkg"; then
-      install_list+=("$pkg")
-    else
-      warn "Skipping unavailable package: ${pkg}"
-    fi
-  done
-
-  if ((${#install_list[@]} > 0)); then
-    apt_install "${install_list[@]}" || { error "Failed to install base dependencies."; return 1; }
-  fi
-
-  touch "$DEPS_STAMP"
-  success "Base dependencies are ready."
-}
-
 ensure_dependencies_once() {
   local missing=0 cmd pkg failed=0
   for cmd in curl wget jq openssl dig ip ss; do
@@ -342,12 +317,15 @@ ensure_dependencies_once() {
   printf '\n  %sInstalling requirements%s\n\n' "$BOLD$CYAN" "$RESET"
   export DEBIAN_FRONTEND=noninteractive
 
-  spin "Updating package lists" apt_update || failed=1
+  spin "Updating package lists" apt_update ||
+    warn "Package list update had errors. Trying to continue."
   for pkg in ca-certificates curl wget gnupg lsb-release apt-transport-https \
              tar gzip xz-utils unzip jq openssl procps iproute2 iputils-ping dnsutils net-tools lsof; do
-    ((failed)) && break
     pkg_available "$pkg" || continue
-    spin "$pkg" apt_install "$pkg" || failed=1
+    spin "$pkg" apt_install "$pkg" || warn "Skipped ${pkg}."
+  done
+  for cmd in curl jq openssl; do
+    have "$cmd" || { error "Required tool '${cmd}' is missing."; failed=1; }
   done
 
   if ((failed)); then
@@ -370,7 +348,9 @@ get_disk_summary() {
 }
 
 get_ip_summary() {
-  hostname -I 2>/dev/null | awk '{print $1}' || echo "N/A"
+  local ip
+  ip="$(hostname -I 2>/dev/null | awk '{print $1}')"
+  echo "${ip:-N/A}"
 }
 
 get_uptime_summary() {
@@ -401,6 +381,7 @@ install_fastfetch() {
     apt_install fastfetch && { success "Fastfetch installed via APT."; return 0; }
   fi
 
+  need_apt || return 1
   info "Fastfetch not in default APT repos; downloading official GitHub release for ${ARCH}..."
   local ff_arch tmp deb_url
   case "$ARCH" in
@@ -433,8 +414,9 @@ install_git_tools() {
   if ! pkg_available gh; then
     info "Adding official GitHub CLI (gh) APT repository..."
     install -d -m 0755 /etc/apt/keyrings
-    curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg |
-      dd of=/etc/apt/keyrings/githubcli-archive-keyring.gpg status=none
+    curl -fsSL -o /etc/apt/keyrings/githubcli-archive-keyring.gpg \
+      https://cli.github.com/packages/githubcli-archive-keyring.gpg ||
+      { error "Could not download the GitHub CLI key."; return 1; }
     chmod go+r /etc/apt/keyrings/githubcli-archive-keyring.gpg
     echo "deb [arch=${ARCH} signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" \
       > /etc/apt/sources.list.d/github-cli.list
@@ -645,7 +627,7 @@ cloudflare_connect() {
   esac
 
   mkdir -p /etc/cloudflared
-  printf 'TUNNEL_TOKEN=%s\n' "$token" > "$CF_ENV"
+  (umask 077; printf 'TUNNEL_TOKEN=%s\n' "$token" > "$CF_ENV") || return 1
   chmod 600 "$CF_ENV"
 
   local p
@@ -714,7 +696,9 @@ dns_diagnostics() {
   echo "${BOLD}NS records:${RESET}";   dig +short NS "$domain" || true
   echo "${BOLD}TXT records:${RESET}";  dig +short TXT "$domain" || true
   echo "${BOLD}Resolver:${RESET}"
-  resolvectl status 2>/dev/null | head -n 20 || cat /etc/resolv.conf
+  local resolver
+  resolver="$(resolvectl status 2>/dev/null)"
+  if [[ -n "$resolver" ]]; then head -n 20 <<<"$resolver"; else cat /etc/resolv.conf; fi
 }
 
 network_diagnostics() {
@@ -730,7 +714,7 @@ ssl_diagnostics() {
   local domain
   read -r -p "Domain to inspect: " domain
   valid_domain "$domain" || { error "Invalid domain."; return 1; }
-  echo | openssl s_client -servername "$domain" -connect "${domain}:443" 2>/dev/null |
+  echo | timeout 15 openssl s_client -servername "$domain" -connect "${domain}:443" 2>/dev/null |
     openssl x509 -noout -subject -issuer -dates -ext subjectAltName 2>/dev/null ||
     warn "Could not retrieve a TLS certificate from ${domain}:443."
 }
@@ -763,11 +747,29 @@ install_ufw() {
   success "UFW installed. It has NOT been enabled yet."
 }
 
+fail2ban_prepare() {
+  [[ -f /var/log/auth.log ]] && return 0
+  if has_systemd; then
+    apt_install python3-systemd || return 1
+    mkdir -p /etc/fail2ban/jail.d
+    printf '[sshd]\nbackend = systemd\n' > /etc/fail2ban/jail.d/gamer-sshd.local
+  else
+    install -m 0640 /dev/null /var/log/auth.log
+  fi
+}
+
 install_fail2ban() {
   need_root || return 1
   apt_install fail2ban || return 1
+  fail2ban_prepare || return 1
   svc_up fail2ban || { error "Fail2ban did not start."; return 1; }
-  success "Fail2ban installed and started."
+  local i
+  for ((i = 0; i < 5; i++)); do
+    fail2ban-client ping >/dev/null 2>&1 && { success "Fail2ban installed and started."; return 0; }
+    sleep 1
+  done
+  error "Fail2ban is installed but not running. See /var/log/fail2ban.log"
+  return 1
 }
 
 security_menu() {
@@ -785,7 +787,8 @@ security_menu() {
     read -r -p "Select: " c || return 0
     case "$c" in
       1) run_action install_ufw; pause ;;
-      2) ufw status verbose 2>/dev/null || warn "UFW not installed."; pause ;;
+      2) if have ufw; then ufw status verbose || warn "UFW cannot read the firewall (common in containers)."
+         else warn "UFW not installed."; fi; pause ;;
       3)
         need_root || { pause; continue; }
         have ufw || apt_install ufw || { pause; continue; }
@@ -793,11 +796,12 @@ security_menu() {
         sshport="$(sshd -T 2>/dev/null | awk '$1=="port"{print $2; exit}')"
         sshport="${sshport:-22}"
         warn "Allowing SSH on TCP port ${sshport} before enabling UFW."
-        ufw allow "${sshport}/tcp"
+        ufw allow "${sshport}/tcp" ||
+          { error "Could not add the SSH rule, so UFW was not enabled."; pause; continue; }
         ufw allow OpenSSH 2>/dev/null || true
         if ask_yes_no "Enable UFW now? Keep your current SSH session open to verify."; then
-          ufw --force enable
-          ufw status verbose
+          if ufw --force enable; then ufw status verbose
+          else error "UFW could not be enabled. This server may block firewall changes."; fi
         fi
         pause
         ;;
@@ -805,7 +809,8 @@ security_menu() {
       5) fail2ban-client status 2>/dev/null || warn "Fail2ban is not active."; pause ;;
       6)
         need_root || { pause; continue; }
-        mkdir -p "${BACKUP_DIR}/ssh"
+        [[ -f /etc/ssh/sshd_config ]] || { warn "SSH server is not installed."; pause; continue; }
+        mkdir -p "${BACKUP_DIR}/ssh" /run/sshd
         cp -a /etc/ssh/sshd_config "${BACKUP_DIR}/ssh/sshd_config.$(date +%Y%m%d-%H%M%S).bak"
         if { have sshd || { warn "SSH server is not installed."; false; }; } && sshd -t; then
           success "SSH config syntax is valid. Backup saved in ${BACKUP_DIR}/ssh."
@@ -838,7 +843,8 @@ install_wings_binary() {
     error "Failed to download Wings binary."
     return 1
   fi
-  install -o root -g root -m 0755 "$tmp" "$WINGS_BIN"
+  install -o root -g root -m 0755 "$tmp" "$WINGS_BIN" ||
+    { rm -f "$tmp"; error "Could not install Wings."; return 1; }
   rm -f "$tmp"
   "$WINGS_BIN" --version 2>/dev/null || "$WINGS_BIN" version 2>/dev/null || true
   success "Wings binary installed at ${WINGS_BIN}."
@@ -884,7 +890,7 @@ EOF
   systemctl daemon-reload
   systemctl enable wings
   if [[ -s "$WINGS_CONFIG" ]]; then
-    systemctl restart wings
+    systemctl restart wings || { error "Wings did not start. Check option 8 (logs)."; return 1; }
     success "Wings systemd service configured and started."
   else
     warn "Service enabled but not started because ${WINGS_CONFIG} is missing."
@@ -921,9 +927,9 @@ wings_menu() {
       10)
         warn "This removes the Wings service and binary (not your containers or Panel data)."
         if ask_yes_no "Uninstall Wings service and binary?"; then
-          systemctl disable --now wings 2>/dev/null || true
+          has_systemd && systemctl disable --now wings 2>/dev/null
           rm -f "$WINGS_SERVICE" "$WINGS_BIN"
-          systemctl daemon-reload
+          has_systemd && systemctl daemon-reload
           success "Wings service and binary removed."
         fi
         pause
@@ -992,12 +998,12 @@ backup_restore() {
   done
 
   read -r -p "Choose backup number: " choice
-  if [[ ! "$choice" =~ ^[0-9]+$ ]] || ((choice < 1 || choice > ${#files[@]})); then
+  if [[ ! "$choice" =~ ^[0-9]+$ ]] || ((10#$choice < 1 || 10#$choice > ${#files[@]})); then
     error "Invalid selection."
     return 1
   fi
 
-  local archive="${files[$((choice - 1))]}"
+  local archive="${files[$((10#$choice - 1))]}"
   echo "Selected: ${archive}"
   warn "Restore overwrites matching files. A safety snapshot will be created first."
   ask_yes_no "Continue with restore?" || return 0
@@ -1057,10 +1063,10 @@ vps_diagnostics() {
   free -h
   echo
   echo "${BOLD}Disks:${RESET}"
-  df -hT -x tmpfs -x devtmpfs
+  df -hT -x tmpfs -x devtmpfs 2>/dev/null || df -h
   echo
   echo "${BOLD}Top CPU Processes:${RESET}"
-  ps -eo pid,comm,%cpu,%mem --sort=-%cpu | head -n 12
+  { ps -eo pid,comm,%cpu,%mem --sort=-%cpu 2>/dev/null || ps; } | head -n 12
 }
 
 installed_overview() {
@@ -1088,13 +1094,14 @@ need_systemd() {
 
 service_menu_basic() {
   local svc a
-  service --status-all 2>/dev/null || true
+  if have rc-status; then rc-status; else service --status-all 2>/dev/null || true; fi
   read -r -p "Service name (Enter to go back): " svc || return 0
   [[ -n "$svc" ]] || return 0
   valid_name "$svc" || { error "Invalid name."; return 1; }
   read -r -p "Action (status/start/stop/restart): " a || return 0
   case "$a" in
-    status|start|stop|restart) service "$svc" "$a" ;;
+    status|start|stop|restart)
+      if have rc-service; then rc-service "$svc" "$a"; else service "$svc" "$a"; fi ;;
     *) warn "Invalid selection." ;;
   esac
 }
@@ -1147,11 +1154,11 @@ system_cleanup() {
   ask_yes_no "Run apt cleanup?" || return 0
   case "$(pm)" in
     apt-get) apt-get autoremove -y && apt-get clean ;;
-    dnf|yum) "$(pm)" autoremove -y; "$(pm)" clean all ;;
+    dnf|yum) "$(pm)" autoremove -y && "$(pm)" clean all ;;
     pacman) pacman -Sc --noconfirm ;;
     zypper) zypper clean ;;
     apk) apk cache clean 2>/dev/null || true ;;
-  esac
+  esac || { error "Cleanup failed."; return 1; }
   success "Package cleanup completed."
 }
 
@@ -1202,8 +1209,33 @@ latest_v1() {
 PTEROQ_PID="/run/gamer-pteroq.pid"
 PTEROQ_RUNNER="/usr/local/bin/gamer-pteroq-run"
 
-# Start services with systemd, or with "service" in containers.
+NGINX_DIR="/etc/nginx"
+
+# Some containers have no IPv6, so Nginx cannot bind to [::] and fails to start.
+nginx_drop_ipv6() {
+  local f
+  for f in "$NGINX_DIR"/sites-available/* "$NGINX_DIR"/conf.d/*.conf; do
+    [[ -f "$f" ]] && sed -i -E 's/^([[:space:]]*)(listen[[:space:]]+\[::\])/\1# \2/' "$f"
+  done
+}
+
+# Start services; retry Nginx once without IPv6 if it fails.
 svc_up() {
+  local n
+  for n in "$@"; do
+    svc_start "$n" && continue
+    [[ "$n" == nginx ]] || return 1
+    echo "Nginx did not start, retrying without IPv6 listeners."
+    nginx_drop_ipv6
+    if ! { nginx -t && svc_start nginx; }; then
+      tail -n 5 /var/log/nginx/error.log 2>/dev/null
+      return 1
+    fi
+  done
+}
+
+# Start services with systemd, or with "service" in containers.
+svc_start() {
   local n
   for n in "$@"; do
     if has_systemd; then
@@ -1244,7 +1276,6 @@ panel_packages() {
   local e
   for e in common cli gd mysql mbstring bcmath xml fpm curl zip; do pkgs+=("php${PHP_VER}-${e}"); done
   apt_install "${pkgs[@]}" || return 1
-  svc_up mariadb redis-server nginx cron "php${PHP_VER}-fpm"
 }
 
 install_composer() {
@@ -1320,7 +1351,8 @@ panel_repair() {
   PHP_VER="$(php -r 'echo PHP_MAJOR_VERSION.".".PHP_MINOR_VERSION;' 2>/dev/null)"
   [[ "$PHP_VER" =~ ^8\.[23]$ ]] || PHP_VER="8.3"
   info "Panel found. Repairing it (your data and key are kept)."
-  spin "Starting services" svc_up mariadb redis-server nginx cron "php${PHP_VER}-fpm" &&
+  spin "Starting cron" svc_up cron || warn "Cron did not start."
+  spin "Starting services" svc_up mariadb redis-server nginx "php${PHP_VER}-fpm" &&
   spin "Checking Composer" install_composer &&
   spin "Repairing panel files" panel_composer &&
   spin "Clearing cache" panel_art optimize:clear &&
@@ -1387,8 +1419,21 @@ pterodactyl_install() {
     ssl=1; scheme="https"
   fi
 
+  local free_kb
+  free_kb="$(df -Pk /var 2>/dev/null | awk 'NR==2 {print $4}')"
+  if [[ "$free_kb" =~ ^[0-9]+$ ]] && ((free_kb < 2097152)); then
+    warn "Less than 2 GB of disk space is free."
+    ask_yes_no "Continue anyway?" || return 0
+  fi
+
   spin "Installing requirements" panel_packages || { error "See ${LOG_FILE}"; return 1; }
   PHP_VER="8.3"; [[ "${OS_ID}:${OS_VERSION}" == "debian:12" ]] && PHP_VER="8.2"
+
+  local svc
+  for svc in mariadb redis-server nginx "php${PHP_VER}-fpm"; do
+    spin "Starting ${svc}" svc_up "$svc" || { error "${svc} did not start."; return 1; }
+  done
+  spin "Starting cron" svc_up cron || warn "Cron did not start: scheduled panel tasks will not run."
 
   if [[ ! -f "$marker" ]] && [[ -n "$(mysql -N -e 'SHOW TABLES FROM panel' 2>/dev/null)" ]]; then
     error "A database called 'panel' already has data. Nothing was changed."
@@ -1450,7 +1495,7 @@ env_value() {
 
 pterodactyl_uninstall() {
   need_root || return 1
-  local dir="/var/www/pterodactyl" bak db="" user="" answer u f
+  local dir="$PANEL_DIR" bak db="" user="" answer u f
   [[ -f "${dir}/artisan" ]] || { warn "No Pterodactyl panel found in ${dir}."; return 0; }
 
   warn "This removes the panel files, queue worker, cron job and Nginx site."
@@ -1466,6 +1511,7 @@ pterodactyl_uninstall() {
   spin "Backing up panel files" tar -czf "${bak}/panel.tar.gz" -C /var/www pterodactyl ||
     { error "Backup failed. Nothing was removed."; return 1; }
 
+  have mysqldump && svc_up mariadb >>"$LOG_FILE" 2>&1
   if valid_name "$db" && have mysqldump &&
      ask_yes_no "Also delete the database '${db}' (servers, users, nodes)?"; then
     if mysqldump --single-transaction "$db" > "${bak}/database.sql" 2>>"$LOG_FILE"; then
@@ -1516,7 +1562,7 @@ nginx_ssl_setup() {
     cat > "$conf" <<EOF
 server {
     listen 80;
-    listen [::]:80;
+    $([[ -f /proc/net/if_inet6 ]] && echo "listen [::]:80;")
     server_name ${domain};
 
     location / {
