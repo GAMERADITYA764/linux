@@ -1065,17 +1065,96 @@ install_wings_binary() {
     arm64) url="https://github.com/pterodactyl/wings/releases/download/${wtag}/wings_linux_arm64" ;;
   esac
   tmp="$(mktemp)"
-  info "Downloading latest Pterodactyl Wings binary for ${ARCH}..."
-  if ! curl -fL --retry 3 --connect-timeout 20 -o "$tmp" "$url"; then
-    rm -f "$tmp"
-    error "Failed to download Wings binary."
-    return 1
+  info "Downloading Pterodactyl Wings ${wtag} for ${ARCH}..."
+  if have curl; then
+    curl -fL --retry 3 --connect-timeout 20 -o "$tmp" "$url"
+  elif have wget; then
+    wget -qO "$tmp" "$url"
+  else
+    rm -f "$tmp"; error "Neither curl nor wget is available."; return 1
+  fi || { rm -f "$tmp"; error "Failed to download Wings binary."; return 1; }
+
+  local was_running=0
+  if svc_is_active wings.service; then
+    was_running=1
+    wings_action stop >/dev/null 2>&1 || true
   fi
+
   install -o root -g root -m 0755 "$tmp" "$WINGS_BIN" ||
     { rm -f "$tmp"; error "Could not install Wings."; return 1; }
   rm -f "$tmp"
   "$WINGS_BIN" --version 2>/dev/null || "$WINGS_BIN" version 2>/dev/null || true
-  success "Wings binary installed at ${WINGS_BIN}."
+  success "Wings binary (${wtag}) installed at ${WINGS_BIN}."
+  if ((was_running)); then
+    wings_action start || true
+  fi
+}
+
+wings_configure_interactive() {
+  need_root || return 1
+  [[ -x "$WINGS_BIN" ]] || { warn "Install Wings binary first (option 1)."; return 1; }
+  mkdir -p /etc/pterodactyl
+
+  echo "${BOLD}Configure Wings (${WINGS_CONFIG})${RESET}"
+  item 1 "Paste Auto-Deploy command from Panel (wings configure ...)"
+  item 2 "Paste raw config.yml contents"
+  item 0 "Skip / Cancel"
+  read -r -p "Choice [1]: " cfg_mode
+  case "${cfg_mode:-1}" in
+    1)
+      local cmd_line="" panel_url="" token="" node_id="" insecure=0
+      flush_input
+      echo "In your Panel -> Nodes -> Your Node -> Configuration -> Generate Token, copy the command and paste it below:"
+      read -r -p "Paste command: " cmd_line || return 1
+      if [[ "$cmd_line" =~ --panel-url[=[:space:]]+([^[:space:]]+) ]]; then
+        panel_url="${BASH_REMATCH[1]//[\"\']/}"
+      fi
+      if [[ "$cmd_line" =~ --token[=[:space:]]+([^[:space:]]+) ]]; then
+        token="${BASH_REMATCH[1]//[\"\']/}"
+      fi
+      if [[ "$cmd_line" =~ --node[=[:space:]]+([0-9]+) ]]; then
+        node_id="${BASH_REMATCH[1]}"
+      fi
+      [[ "$cmd_line" == *"--allow-insecure"* ]] && insecure=1
+
+      if [[ -z "$panel_url" || -z "$token" || -z "$node_id" ]]; then
+        error "Could not parse --panel-url, --token, and --node from what you pasted."
+        return 1
+      fi
+      local -a cfg_args=(configure --panel-url "$panel_url" --token "$token" --node "$node_id")
+      if ((insecure)) || ask_yes_no "Allow insecure/self-signed SSL when connecting to Panel?"; then
+        cfg_args+=(--allow-insecure)
+      fi
+      "$WINGS_BIN" "${cfg_args[@]}" || { error "wings configure failed."; return 1; }
+      chmod 600 "$WINGS_CONFIG" 2>/dev/null || true
+      success "Wings config.yml generated at ${WINGS_CONFIG}."
+      ;;
+    2)
+      echo "Paste config.yml below. When finished, type EOF on a new line and press Enter:"
+      local tmp_cfg
+      tmp_cfg="$(mktemp)"
+      local line_in
+      while IFS= read -r line_in; do
+        [[ "$line_in" == "EOF" ]] && break
+        printf '%s\n' "$line_in" >> "$tmp_cfg"
+      done
+      if [[ ! -s "$tmp_cfg" ]]; then
+        rm -f "$tmp_cfg"
+        warn "Empty config; nothing saved."
+        return 1
+      fi
+      install -o root -g root -m 0600 "$tmp_cfg" "$WINGS_CONFIG"
+      rm -f "$tmp_cfg"
+      success "Saved ${WINGS_CONFIG}."
+      ;;
+    0)
+      return 1
+      ;;
+    *)
+      warn "Invalid selection."
+      return 1
+      ;;
+  esac
 }
 
 wings_setup_service() {
@@ -1084,11 +1163,22 @@ wings_setup_service() {
     warn "Install Wings binary first (option 1)."
     return 1
   fi
+  if ! have docker; then
+    warn "Docker is not installed yet (required by Wings)."
+    if ask_yes_no "Install Docker now?"; then
+      install_docker || return 1
+    fi
+  fi
+
   mkdir -p /etc/pterodactyl
   if [[ ! -s "$WINGS_CONFIG" ]]; then
     warn "Wings config.yml is missing at ${WINGS_CONFIG}."
-    echo "Generate node config from your Pterodactyl Panel and save it to ${WINGS_CONFIG}."
-    ask_yes_no "Create Wings service anyway?" || return 0
+    if ask_yes_no "Configure Wings now (paste Panel Auto-Deploy command or config.yml)?"; then
+      wings_configure_interactive || true
+    fi
+    if [[ ! -s "$WINGS_CONFIG" ]]; then
+      ask_yes_no "Create Wings service anyway without config.yml?" || return 0
+    fi
   fi
 
   if has_systemd; then
@@ -1096,16 +1186,13 @@ wings_setup_service() {
 [Unit]
 Description=Pterodactyl Wings Daemon
 After=docker.service
-Requires=docker.service
-PartOf=docker.service
+Wants=docker.service
 
 [Service]
 User=root
 WorkingDirectory=/etc/pterodactyl
 LimitNOFILE=4096
-RuntimeDirectory=wings
-RuntimeDirectoryMode=0755
-PIDFile=/run/wings/daemon.pid
+PIDFile=/var/run/wings/daemon.pid
 ExecStart=/usr/local/bin/wings
 Restart=on-failure
 StartLimitInterval=180
@@ -1118,6 +1205,9 @@ EOF
     systemctl daemon-reload
     systemctl enable wings >>"$LOG_FILE" 2>&1
     if [[ -s "$WINGS_CONFIG" ]]; then
+      if have docker && ! docker info >/dev/null 2>&1; then
+        svc_up docker >>"$LOG_FILE" 2>&1 || true
+      fi
       systemctl restart wings || { error "Wings did not start. Check option 8 (logs)."; return 1; }
       success "Wings systemd service configured and started."
     else
@@ -1131,7 +1221,7 @@ EOF
   cat > "$runner" <<EOF
 #!/usr/bin/env bash
 cd /etc/pterodactyl || exit 1
-mkdir -p /run/wings
+mkdir -p /var/run/wings /run/wings
 while true; do
   "${WINGS_BIN}"
   sleep 5
@@ -1140,6 +1230,9 @@ EOF
   chmod 755 "$runner"
   daemon_setup_ctl wings
   if [[ -s "$WINGS_CONFIG" ]]; then
+    if have docker && ! docker info >/dev/null 2>&1; then
+      svc_up docker >>"$LOG_FILE" 2>&1 || true
+    fi
     daemon_start_bg wings || { error "Wings did not start. Check option 8 (logs)."; return 1; }
     success "Wings background service configured and started (auto-start enabled)."
   else
@@ -1149,11 +1242,24 @@ EOF
 
 wings_action() {
   local act="$1"
+  if [[ "$act" == start || "$act" == restart ]]; then
+    [[ -x "$WINGS_BIN" ]] || { warn "Install Wings binary first (option 1)."; return 1; }
+    [[ -s "$WINGS_CONFIG" ]] || { warn "Wings config.yml is missing at ${WINGS_CONFIG}. Configure it first (option 3 or 9)."; return 1; }
+    if ! have docker; then
+      error "Docker is not installed. Install Docker first (option 2)."
+      return 1
+    fi
+    if ! docker info >/dev/null 2>&1; then
+      info "Starting Docker..."
+      svc_up docker >>"$LOG_FILE" 2>&1 || warn "Docker could not be started automatically."
+    fi
+  fi
+
   if has_systemd; then
     case "$act" in
-      start)   systemctl start wings && success "Wings started." ;;
+      start)   systemctl start wings && success "Wings started." || { error "Wings failed to start. Check option 8 (logs)."; return 1; } ;;
       stop)    systemctl stop wings && success "Wings stopped." ;;
-      restart) systemctl restart wings && success "Wings restarted." ;;
+      restart) systemctl restart wings && success "Wings restarted." || { error "Wings failed to restart. Check option 8 (logs)."; return 1; } ;;
       status)  systemctl status wings --no-pager || true ;;
       logs)    journalctl -u wings -n 100 --no-pager || true ;;
     esac
@@ -1204,7 +1310,7 @@ wings_menu() {
     item 6 "Restart Wings"
     item 7 "Wings status"
     item 8 "View Wings logs"
-    item 9 "Check Wings config.yml"
+    item 9 "Configure / Check Wings config.yml"
     item 10 "Uninstall Wings service and binary"
     item 0 "Back"
     line
@@ -1218,7 +1324,16 @@ wings_menu() {
       6) run_action wings_action restart; pause ;;
       7) run_action wings_action status; pause ;;
       8) run_action wings_action logs; pause ;;
-      9) if [[ -s "$WINGS_CONFIG" ]]; then success "Config file exists: ${WINGS_CONFIG}"; else warn "Missing or empty: ${WINGS_CONFIG}"; fi; pause ;;
+      9)
+        if [[ -s "$WINGS_CONFIG" ]]; then
+          success "Config file exists: ${WINGS_CONFIG}"
+          ask_yes_no "Reconfigure Wings config.yml?" && run_action wings_configure_interactive
+        else
+          warn "Missing or empty: ${WINGS_CONFIG}"
+          run_action wings_configure_interactive
+        fi
+        pause
+        ;;
       10)
         warn "This removes the Wings service and binary (not your containers or Panel data)."
         if ask_yes_no "Uninstall Wings service and binary?"; then
@@ -1952,6 +2067,15 @@ CONF
 
 panel_detect_php() {
   PHP_VER="$(php -r 'echo PHP_MAJOR_VERSION.".".PHP_MINOR_VERSION;' 2>/dev/null)"
+  if [[ ! "$PHP_VER" =~ ^8\.[2345]$ ]] || [[ ! -d "/etc/php/${PHP_VER}/fpm" ]]; then
+    local v
+    for v in 8.4 8.3 8.2; do
+      if [[ -d "/etc/php/${v}/fpm" ]]; then
+        PHP_VER="$v"
+        break
+      fi
+    done
+  fi
   [[ "$PHP_VER" =~ ^8\.[2345]$ ]] || PHP_VER="8.3"
 }
 
@@ -1959,6 +2083,12 @@ panel_restart() {
   need_root || return 1
   [[ -f "${PANEL_DIR}/artisan" ]] || { warn "No Pterodactyl Panel found in ${PANEL_DIR}."; return 1; }
   panel_detect_php
+  mkdir -p /run/php
+  chown www-data:www-data /run/php 2>/dev/null || true
+  if [[ -f /etc/nginx/sites-available/pterodactyl.conf ]]; then
+    sed -i -E "s|unix:/run/php/php[0-9.]+-fpm\.sock;|unix:/run/php/php${PHP_VER}-fpm.sock;|g" \
+      /etc/nginx/sites-available/pterodactyl.conf 2>/dev/null || true
+  fi
   spin "Restarting database and Redis" svc_up mariadb redis-server || return 1
   spin "Restarting PHP-FPM and Nginx" svc_up "php${PHP_VER}-fpm" nginx || return 1
   if has_systemd; then
@@ -2400,6 +2530,9 @@ blueprint_fix_500() {
   [[ -f "${PANEL_DIR}/artisan" ]] || { warn "Pterodactyl panel not found in ${PANEL_DIR}."; return 1; }
   panel_detect_php
 
+  # Clear Laravel maintenance mode (503 Service Unavailable)
+  rm -f "${PANEL_DIR}/storage/framework/down" "${PANEL_DIR}/storage/framework/maintenance.php" 2>/dev/null || true
+
   if grep -RqsE "ExtensionfsConfigProvider|BlueprintBaseLibrary" "${PANEL_DIR}/app" "${PANEL_DIR}/config" "${PANEL_DIR}/bootstrap" 2>/dev/null; then
     blueprint_ensure_files
   fi
@@ -2423,7 +2556,7 @@ blueprint_fix_500() {
   " || warn "Some cache clear commands returned warnings."
 
   panel_restart || warn "Could not restart all panel services."
-  success "Permissions & caches fixed (500 error resolved)."
+  success "Panel 500/503 fix applied (maintenance mode cleared, PHP-FPM/Nginx/pteroq restarted)."
 }
 
 blueprint_install_framework() {
@@ -2488,338 +2621,6 @@ RC
   success "Blueprint Framework installed."
 }
 
-blueprint_install_extensions() {
-  need_root || return 1
-  need_apt || return 1
-  [[ -f "${PANEL_DIR}/artisan" ]] || { error "Pterodactyl panel not found in ${PANEL_DIR}. Install the panel first."; return 1; }
-
-  local ext_dir="${1:-}" auto_yes="${2:-0}"
-  if [[ -z "$ext_dir" ]]; then
-    flush_input
-    read -r -p "Folder containing .blueprint files [${PWD}]: " ext_dir || return 0
-    ext_dir="${ext_dir:-$PWD}"
-  fi
-  [[ -d "$ext_dir" ]] || { error "Folder not found: ${ext_dir}"; return 1; }
-  ext_dir="$(cd "$ext_dir" && pwd)"
-
-  if ! have blueprint || [[ ! -f "${PANEL_DIR}/.blueprintrc" ]]; then
-    info "Blueprint is not installed yet. Installing Blueprint Framework first..."
-    blueprint_install_framework || return 1
-  else
-    info "Blueprint is already installed."
-  fi
-
-  shopt -s nullglob
-  local files=("${ext_dir}"/*.blueprint)
-  if ((${#files[@]} == 0)); then
-    local search_dir
-    for search_dir in "$PANEL_DIR" /root /root/themes /tmp; do
-      [[ -d "$search_dir" && "$search_dir" != "$ext_dir" ]] || continue
-      local found=("${search_dir}"/*.blueprint)
-      if ((${#found[@]} > 0)); then
-        info "Found ${#found[@]} .blueprint file(s) in ${search_dir}."
-        ext_dir="$search_dir"
-        files=("${found[@]}")
-        break
-      fi
-    done
-  fi
-  shopt -u nullglob
-
-  if ((${#files[@]} == 0)); then
-    warn "No .blueprint files found in ${ext_dir}."
-    if [[ -t 0 ]] && ask_yes_no "Enter another folder path or .blueprint URL?"; then
-      local custom_src=""
-      flush_input
-      read -r -p "Folder path or .blueprint URL: " custom_src || return 0
-      if [[ -d "$custom_src" ]]; then
-        blueprint_install_extensions "$custom_src" 0
-        return $?
-      elif [[ -f "$custom_src" || "$custom_src" =~ ^https?:// ]]; then
-        blueprint_install_single
-        return $?
-      else
-        warn "Not a valid folder, file, or URL."
-      fi
-    else
-      info "Put .blueprint files in your folder (or ${PANEL_DIR}) and run: sudo bash $0 --blueprint /path/to/folder"
-    fi
-    return 0
-  fi
-
-  echo "Found ${#files[@]} .blueprint file(s):"
-  local i
-  for i in "${!files[@]}"; do
-    printf '  %d. %s\n' "$((i + 1))" "$(basename "${files[$i]}")"
-  done
-
-  if ((auto_yes == 0)); then
-    ask_yes_no "Install all ${#files[@]} theme/extension(s) now?" || { info "Cancelled."; return 0; }
-  fi
-
-  cd "$PANEL_DIR" || return 1
-  local f name failed=()
-  for f in "${files[@]}"; do
-    name="$(basename "$f" .blueprint)"
-    info "Installing ${name}..."
-    [[ "$f" -ef "${PANEL_DIR}/${name}.blueprint" ]] || cp "$f" "${PANEL_DIR}/"
-    if ! blueprint -i "$name"; then
-      failed+=("$name")
-    fi
-  done
-
-  blueprint_fix_500
-
-  if ((${#failed[@]} > 0)); then
-    error "These failed to install: ${failed[*]}"
-    return 1
-  fi
-  success "All themes/extensions installed and panel permissions/cache fixed."
-}
-
-blueprint_install_single() {
-  need_root || return 1
-  [[ -f "${PANEL_DIR}/artisan" ]] || { error "Pterodactyl panel not found in ${PANEL_DIR}. Install the panel first."; return 1; }
-
-  if ! have blueprint || [[ ! -f "${PANEL_DIR}/.blueprintrc" ]]; then
-    info "Blueprint is not installed yet. Installing Blueprint Framework first..."
-    blueprint_install_framework || return 1
-  fi
-
-  local src="" tmp_file=""
-  flush_input
-  read -r -p "Path or URL to .blueprint file (q to cancel): " src || return 0
-  [[ -z "$src" || "$src" == q ]] && return 0
-
-  if [[ "$src" =~ ^https?:// ]]; then
-    local fname="${src##*/}"
-    fname="${fname%%\?*}"
-    [[ "$fname" == *.blueprint ]] || fname="extension.blueprint"
-    tmp_file="${PANEL_DIR}/${fname}"
-    spin "Downloading ${fname}" curl -fL --retry 3 --connect-timeout 20 -o "$tmp_file" "$src" ||
-      { rm -f "$tmp_file"; error "Download failed."; return 1; }
-    src="$tmp_file"
-  fi
-
-  [[ -f "$src" ]] || { error "File not found: ${src}"; return 1; }
-  local name
-  name="$(basename "$src" .blueprint)"
-  [[ "$src" -ef "${PANEL_DIR}/${name}.blueprint" ]] || cp "$src" "${PANEL_DIR}/"
-
-  cd "$PANEL_DIR" || return 1
-  if blueprint -i "$name"; then
-    blueprint_fix_500
-    success "Installed '${name}'."
-  else
-    blueprint_fix_500 || true
-    error "Failed to install '${name}'."
-    return 1
-  fi
-}
-
-blueprint_pick_installed() {
-  local _var="$1" ext_root="${PANEL_DIR}/.blueprint/extensions"
-  shopt -s nullglob
-  local dirs=("${ext_root}"/*/)
-  shopt -u nullglob
-  local -a names=()
-  local d n
-  for d in "${dirs[@]}"; do
-    n="$(basename "$d")"
-    [[ "$n" == "blueprint" ]] && continue
-    names+=("$n")
-  done
-  if ((${#names[@]} == 0)); then
-    warn "No installed Blueprint themes or extensions found."
-    return 1
-  fi
-  echo "Installed Blueprint themes / extensions:"
-  local i=1
-  for n in "${names[@]}"; do
-    printf '  %d) %s\n' "$i" "$n"
-    i=$((i + 1))
-  done
-  local ch=""
-  read -r -p "Select number (0 to cancel): " ch || return 1
-  [[ "$ch" =~ ^[0-9]+$ ]] && ((ch >= 1 && ch <= ${#names[@]})) || return 1
-  printf -v "$_var" '%s' "${names[$((ch - 1))]}"
-}
-
-blueprint_uninstall_item() {
-  local label="$1" target=""
-  need_root || return 1
-  [[ -f "${PANEL_DIR}/artisan" ]] || { error "Pterodactyl panel not found in ${PANEL_DIR}."; return 1; }
-  have blueprint || { error "Blueprint is not installed."; return 1; }
-
-  blueprint_pick_installed target || return 0
-  ask_yes_no "Uninstall ${label} '${target}'?" || { info "Cancelled."; return 0; }
-
-  cd "$PANEL_DIR" || return 1
-  if blueprint -remove "$target"; then
-    blueprint_fix_500
-    success "${label} '${target}' uninstalled."
-  else
-    blueprint_fix_500 || true
-    error "Failed to uninstall '${target}'."
-    return 1
-  fi
-}
-
-blueprint_update_item() {
-  local label="$1" target=""
-  need_root || return 1
-  [[ -f "${PANEL_DIR}/artisan" ]] || { error "Pterodactyl panel not found in ${PANEL_DIR}."; return 1; }
-  have blueprint || { error "Blueprint is not installed."; return 1; }
-
-  blueprint_pick_installed target || return 0
-
-  # Look for a matching .blueprint file first, or ask for path/URL
-  local src="" search_dir
-  shopt -s nullglob
-  for search_dir in "$PWD" "$PANEL_DIR" /root /root/themes /tmp; do
-    if [[ -f "${search_dir}/${target}.blueprint" ]]; then
-      src="${search_dir}/${target}.blueprint"
-      break
-    fi
-  done
-  shopt -u nullglob
-
-  if [[ -n "$src" ]]; then
-    info "Found matching file: ${src}"
-    ask_yes_no "Update '${target}' using ${src}?" || src=""
-  fi
-
-  if [[ -z "$src" ]]; then
-    flush_input
-    read -r -p "Path or URL to updated ${target}.blueprint (q to cancel): " src || return 0
-    [[ -z "$src" || "$src" == q ]] && return 0
-  fi
-
-  if [[ "$src" =~ ^https?:// ]]; then
-    local tmp_file="${PANEL_DIR}/${target}.blueprint"
-    spin "Downloading ${target}.blueprint" curl -fL --retry 3 --connect-timeout 20 -o "$tmp_file" "$src" ||
-      { rm -f "$tmp_file"; error "Download failed."; return 1; }
-    src="$tmp_file"
-  fi
-
-  [[ -f "$src" ]] || { error "File not found: ${src}"; return 1; }
-  local fname
-  fname="$(basename "$src" .blueprint)"
-  [[ "$src" -ef "${PANEL_DIR}/${fname}.blueprint" ]] || cp "$src" "${PANEL_DIR}/"
-
-  cd "$PANEL_DIR" || return 1
-  if blueprint -i "$fname"; then
-    blueprint_fix_500
-    success "${label} '${target}' updated."
-  else
-    blueprint_fix_500 || true
-    error "Failed to update '${target}'."
-    return 1
-  fi
-}
-
-blueprint_upgrade_framework() {
-  need_root || return 1
-  [[ -f "${PANEL_DIR}/artisan" ]] || { error "Pterodactyl panel not found in ${PANEL_DIR}."; return 1; }
-  have blueprint || { error "Blueprint is not installed."; return 1; }
-  cd "$PANEL_DIR" || return 1
-  if blueprint -upgrade; then
-    blueprint_fix_500
-    success "Blueprint Framework upgraded."
-  else
-    blueprint_fix_500 || true
-    error "Blueprint upgrade failed."
-    return 1
-  fi
-}
-
-blueprint_install_by_type() {
-  local label="$1"
-  need_root || return 1
-  [[ -f "${PANEL_DIR}/artisan" ]] || { error "Pterodactyl panel not found in ${PANEL_DIR}. Install the panel first."; return 1; }
-
-  echo "Install ${label} from:"
-  item 1 "Folder of .blueprint files (like ptero.sh)"
-  item 2 "Single .blueprint file path or URL"
-  item 0 "Cancel"
-  read -r -p "Choice [1]: " mode
-  case "${mode:-1}" in
-    1) blueprint_install_extensions ;;
-    2) blueprint_install_single ;;
-    0) return 0 ;;
-    *) warn "Invalid selection."; return 1 ;;
-  esac
-}
-
-blueprint_manage_menu() {
-  local label="$1"
-  while true; do
-    banner
-    echo "${BOLD}PTERODACTYL ${label^^} MANAGER${RESET}  $(badge_cmd blueprint)"
-    item 1 "Install ${label} (folder or .blueprint file/URL)"
-    item 2 "Uninstall ${label} (select installed)"
-    item 3 "Update ${label} (select installed)"
-    if [[ "$label" == "Extension" ]]; then
-      item 4 "Upgrade Blueprint Framework"
-    fi
-    item 0 "Back"
-    line
-    read -r -p "Select: " c || return 0
-    case "$c" in
-      1) run_action blueprint_install_by_type "$label"; pause ;;
-      2) run_action blueprint_uninstall_item "$label"; pause ;;
-      3) run_action blueprint_update_item "$label"; pause ;;
-      4) [[ "$label" == "Extension" ]] && { run_action blueprint_upgrade_framework; pause; } || { warn "Invalid selection."; pause; } ;;
-      0) return 0 ;;
-      *) warn "Invalid selection."; pause ;;
-    esac
-  done
-}
-
-blueprint_install_hyperv() {
-  need_root || return 1
-  [[ -f "${PANEL_DIR}/artisan" ]] || { error "Pterodactyl panel not found in ${PANEL_DIR}. Install the panel first."; return 1; }
-
-  if ! have blueprint || [[ ! -f "${PANEL_DIR}/.blueprintrc" ]]; then
-    info "Blueprint is not installed yet. Installing Blueprint Framework first..."
-    blueprint_install_framework || return 1
-  fi
-
-  local found_file="" search_dir
-  shopt -s nullglob nocaseglob
-  for search_dir in "$PWD" "$PANEL_DIR" /root /root/themes /tmp; do
-    [[ -d "$search_dir" ]] || continue
-    local matches=("${search_dir}"/*hyper*.blueprint)
-    if ((${#matches[@]} > 0)); then
-      found_file="${matches[0]}"
-      break
-    fi
-  done
-  shopt -u nullglob nocaseglob
-
-  if [[ -n "$found_file" ]]; then
-    info "Found Hyper V file: ${found_file}"
-    if ask_yes_no "Install $(basename "$found_file")?"; then
-      local name
-      name="$(basename "$found_file" .blueprint)"
-      [[ "$found_file" -ef "${PANEL_DIR}/${name}.blueprint" ]] || cp "$found_file" "${PANEL_DIR}/"
-      cd "$PANEL_DIR" || return 1
-      if blueprint -i "$name"; then
-        blueprint_fix_500
-        success "Hyper V (${name}) installed."
-        return 0
-      else
-        blueprint_fix_500 || true
-        error "Failed to install ${name}."
-        return 1
-      fi
-    fi
-  fi
-
-  info "Place your Hyper V .blueprint file in ${PANEL_DIR} or provide its path/URL below."
-  blueprint_install_single
-}
-
 blueprint_uninstall_framework() {
   need_root || return 1
   [[ -f "${PANEL_DIR}/artisan" ]] || { error "Pterodactyl panel not found in ${PANEL_DIR}."; return 1; }
@@ -2866,45 +2667,21 @@ blueprint_uninstall_framework() {
   success "Blueprint Framework uninstalled."
 }
 
-blueprint_framework_menu() {
+blueprint_menu() {
   while true; do
     banner
-    echo "${BOLD}BLUEPRINT FRAMEWORK${RESET}  $(badge_cmd blueprint)"
-    item 1 "Install Blueprint Framework"
-    item 2 "Upgrade Blueprint Framework"
-    item 3 "Uninstall Blueprint Framework"
-    item 4 "Fix 500 Error (Repair Permissions, Cache & Restart)"
+    echo "${BOLD}BLUEPRINT${RESET}  $(badge_cmd blueprint)"
+    item 1 "Install Blueprint"
+    item 2 "Uninstall Blueprint"
+    item 3 "Fix Panel 500 / 503 Error"
     item 0 "Back"
     line
     read -r -p "Select: " c || return 0
     case "$c" in
       1) run_action blueprint_install_framework; pause ;;
-      2) run_action blueprint_upgrade_framework; pause ;;
-      3) run_action blueprint_uninstall_framework; pause ;;
-      4) run_action blueprint_fix_500; pause ;;
+      2) run_action blueprint_uninstall_framework; pause ;;
+      3) run_action blueprint_fix_500; pause ;;
       0) return 0 ;;
-      *) warn "Invalid selection."; pause ;;
-    esac
-  done
-}
-
-blueprint_menu() {
-  while true; do
-    banner
-    echo "${BOLD}PTERODACTYL THEMES & BLUEPRINT${RESET}  $(badge_cmd blueprint)"
-    item 1 "Blueprint"
-    item 2 "Theme"
-    item 3 "Extension"
-    item 4 "Hyper V"
-    item 5 "Exit"
-    line
-    read -r -p "Select: " c || return 0
-    case "$c" in
-      1) blueprint_framework_menu ;;
-      2) blueprint_manage_menu "Theme" ;;
-      3) blueprint_manage_menu "Extension" ;;
-      4) run_action blueprint_install_hyperv; pause ;;
-      5|0) return 0 ;;
       *) warn "Invalid selection."; pause ;;
     esac
   done
@@ -3183,7 +2960,7 @@ pterodactyl_menu() {
     item 2 "Restart Panel"
     item 3 "Add Admin User"
     item 4 "Remove Admin User"
-    item 5 "Themes & Blueprint   $(badge_cmd blueprint)"
+    item 5 "Blueprint            $(badge_cmd blueprint)"
     item 6 "Uninstall"
     if [[ -f "$PANEL_INSTALL_LOG" ]]; then
       item 9 "View Install Progress / Log"
@@ -3964,7 +3741,7 @@ Usage:
   sudo bash $0 --panel              Install / Fix Pterodactyl Panel (v1 or v2)
   sudo bash $0 --panel-restart      Restart Pterodactyl Panel services
   sudo bash $0 --panel-fix          Fix Blueprint / Panel 500 error (permissions & cache)
-  sudo bash $0 --blueprint [DIR]    Install Blueprint + all .blueprint themes/extensions in DIR
+  sudo bash $0 --blueprint          Install Blueprint Framework
   sudo bash $0 --ssl                Setup Nginx + SSL (Let's Encrypt or Self-Signed)
   sudo bash $0 --tunnel             Connect Cloudflare Tunnel
   sudo bash $0 --docker             Install Docker & Docker Compose
@@ -4007,7 +3784,7 @@ main() {
   fi
 
   case "${1:-}" in
-    --blueprint)     blueprint_install_extensions "${2:-$PWD}" 1; exit $? ;;
+    --blueprint)     blueprint_install_framework; exit $? ;;
     --proxmox)       proxmox_install; exit $? ;;
     --proxmox-repos) proxmox_fix_repos; exit $? ;;
     --proxmox-vmbr1) proxmox_setup_vmbr1; exit $? ;;
