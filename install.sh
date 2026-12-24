@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # =============================================================================
 # Gamer_Aditya (v2.0.0)
-# Pterodactyl, Web & Tunnel Manager & VPS
+# All-in-One Pterodactyl, Web & Tunnel Manager & VPS Administration Toolkit
 # Made by gamer_aditya764
 # Full support: Ubuntu 22.04/24.04, Debian 12/13. Basic tools: other Linux.
 # =============================================================================
@@ -2366,23 +2366,42 @@ pterodactyl_uninstall() {
 
 # ------------------------- Blueprint / Themes / 500 Fix --------------------
 
+blueprint_patch_paths() {
+  local bp_sh="${PANEL_DIR}/blueprint.sh"
+  [[ -f "$bp_sh" ]] || return 0
+  # Inside containers (/.dockerenv), Blueprint defaults FOLDER to /app instead of /var/www/pterodactyl.
+  if [[ ! -d /app || "$PANEL_DIR" != "/app" ]]; then
+    sed -i \
+      -e "s|FOLDER=\"/app\"|FOLDER=\"${PANEL_DIR}\"|g" \
+      -e "s|FOLDER='/app'|FOLDER='${PANEL_DIR}'|g" \
+      -e "s|cd /app|cd ${PANEL_DIR}|g" \
+      -e "s|\"/app/|\"${PANEL_DIR}/|g" \
+      -e "s|'/app/|'${PANEL_DIR}/|g" \
+      -e "s| /app/| ${PANEL_DIR}/|g" \
+      "$bp_sh" 2>/dev/null || true
+    # Also patch grabenv.sh or other helper scripts if they reference /app
+    if [[ -d "${PANEL_DIR}/scripts/libraries" ]]; then
+      grep -rl "/app" "${PANEL_DIR}/scripts" 2>/dev/null | xargs -r sed -i "s|/app|${PANEL_DIR}|g" 2>/dev/null || true
+    fi
+  fi
+}
+
+blueprint_ensure_files() {
+  local bp_priv="${PANEL_DIR}/.blueprint/extensions/blueprint/private"
+  mkdir -p "${bp_priv}/db" "${bp_priv}/debug"
+  [[ -f "${bp_priv}/extensionfs.php" ]] || printf '<?php\n\nreturn [];\n' > "${bp_priv}/extensionfs.php"
+  [[ -f "${bp_priv}/db/installed_extensions" ]] || : > "${bp_priv}/db/installed_extensions"
+  [[ -f "${bp_priv}/db/version" ]] || : > "${bp_priv}/db/version"
+  [[ -f "${bp_priv}/debug/logs.txt" ]] || : > "${bp_priv}/debug/logs.txt"
+}
+
 blueprint_fix_500() {
   need_root || return 1
   [[ -f "${PANEL_DIR}/artisan" ]] || { warn "Pterodactyl panel not found in ${PANEL_DIR}."; return 1; }
   panel_detect_php
 
-  local extfs="${PANEL_DIR}/.blueprint/extensions/blueprint/private/extensionfs.php"
-  if [[ ! -f "$extfs" ]] && grep -Rqs "ExtensionfsConfigProvider" "${PANEL_DIR}/app" "${PANEL_DIR}/config" "${PANEL_DIR}/bootstrap" 2>/dev/null; then
-    warn "Missing Blueprint file detected: ${extfs}"
-    if [[ -f "${PANEL_DIR}/blueprint.sh" && -f "${PANEL_DIR}/.blueprintrc" ]]; then
-      info "Attempting to re-run Blueprint initialization..."
-      (cd "$PANEL_DIR" && bash blueprint.sh) >>"$LOG_FILE" 2>&1 || true
-    fi
-    if [[ ! -f "$extfs" ]]; then
-      mkdir -p "$(dirname "$extfs")"
-      printf '<?php\n\nreturn [];\n' > "$extfs"
-      success "Created fallback ${extfs} to stop 500 crash."
-    fi
+  if grep -RqsE "ExtensionfsConfigProvider|BlueprintBaseLibrary" "${PANEL_DIR}/app" "${PANEL_DIR}/config" "${PANEL_DIR}/bootstrap" 2>/dev/null; then
+    blueprint_ensure_files
   fi
 
   spin "Fixing panel ownership & permissions" bash -c "
@@ -2393,8 +2412,9 @@ blueprint_fix_500() {
   " || { error "Failed to fix permissions."; return 1; }
   [[ -f "${PANEL_DIR}/blueprint.sh" ]] && chmod +x "${PANEL_DIR}/blueprint.sh"
 
-  spin "Clearing Laravel caches" bash -c "
+  spin "Clearing Laravel caches & exiting maintenance mode" bash -c "
     cd '${PANEL_DIR}' &&
+    php${PHP_VER} artisan up || true &&
     php${PHP_VER} artisan view:clear &&
     php${PHP_VER} artisan config:clear &&
     php${PHP_VER} artisan cache:clear &&
@@ -2449,15 +2469,20 @@ blueprint_install_framework() {
     unzip -o release.zip && rm -f release.zip
   " || { error "Failed to download Blueprint release."; return 1; }
 
-  cat > "${PANEL_DIR}/.blueprintrc" <<'RC'
+  export PTERODACTYL_DIRECTORY="$PANEL_DIR"
+
+  cat > "${PANEL_DIR}/.blueprintrc" <<RC
 WEBUSER="www-data";
 OWNERSHIP="www-data:www-data";
 USERSHELL="/bin/bash";
+FOLDER="${PANEL_DIR}";
 RC
 
+  blueprint_patch_paths
+  blueprint_ensure_files
   chmod +x "${PANEL_DIR}/blueprint.sh"
-  info "Running Blueprint installer..."
-  (cd "$PANEL_DIR" && bash blueprint.sh) || warn "Blueprint installer exited with warnings; applying post-install fix..."
+  info "Running Blueprint installer (PTERODACTYL_DIRECTORY=${PTERODACTYL_DIRECTORY})..."
+  (cd "$PANEL_DIR" && PTERODACTYL_DIRECTORY="$PANEL_DIR" bash blueprint.sh) || warn "Blueprint installer exited with warnings; applying post-install fix..."
 
   blueprint_fix_500
   success "Blueprint Framework installed."
@@ -2795,6 +2820,74 @@ blueprint_install_hyperv() {
   blueprint_install_single
 }
 
+blueprint_uninstall_framework() {
+  need_root || return 1
+  [[ -f "${PANEL_DIR}/artisan" ]] || { error "Pterodactyl panel not found in ${PANEL_DIR}."; return 1; }
+  if ! have blueprint && [[ ! -d "${PANEL_DIR}/.blueprint" && ! -f "${PANEL_DIR}/.blueprintrc" ]]; then
+    warn "Blueprint does not appear to be installed."
+    return 0
+  fi
+
+  warn "This removes Blueprint Framework and all Blueprint extensions/themes from ${PANEL_DIR}."
+  ask_yes_no "Uninstall Blueprint Framework?" || { info "Cancelled."; return 0; }
+
+  # Remove installed extensions cleanly if blueprint CLI is working
+  if have blueprint && [[ -d "${PANEL_DIR}/.blueprint/extensions" ]]; then
+    shopt -s nullglob
+    local dirs=("${PANEL_DIR}/.blueprint/extensions"/*/)
+    shopt -u nullglob
+    local d n
+    for d in "${dirs[@]}"; do
+      n="$(basename "$d")"
+      [[ "$n" == "blueprint" ]] && continue
+      (cd "$PANEL_DIR" && blueprint -remove "$n") >>"$LOG_FILE" 2>&1 || true
+    done
+  fi
+
+  # Remove Blueprint provider registrations so Laravel boots cleanly
+  if [[ -f "${PANEL_DIR}/bootstrap/providers.php" ]]; then
+    sed -i '/ExtensionfsConfigProvider/d; /Blueprint/d' "${PANEL_DIR}/bootstrap/providers.php" 2>/dev/null || true
+  fi
+  if [[ -f "${PANEL_DIR}/config/app.php" ]]; then
+    sed -i '/ExtensionfsConfigProvider/d; /Blueprint/d' "${PANEL_DIR}/config/app.php" 2>/dev/null || true
+  fi
+
+  rm -rf "${PANEL_DIR}/app/Providers/Blueprint" \
+         "${PANEL_DIR}/app/Providers/ExtensionfsConfigProvider.php" \
+         "${PANEL_DIR}/.blueprint" \
+         "${PANEL_DIR}/.blueprintrc" \
+         "${PANEL_DIR}/blueprint.sh" \
+         /usr/local/bin/blueprint
+  local bp_bin
+  bp_bin="$(command -v blueprint 2>/dev/null || true)"
+  [[ -n "$bp_bin" ]] && rm -f "$bp_bin"
+
+  blueprint_fix_500
+  success "Blueprint Framework uninstalled."
+}
+
+blueprint_framework_menu() {
+  while true; do
+    banner
+    echo "${BOLD}BLUEPRINT FRAMEWORK${RESET}  $(badge_cmd blueprint)"
+    item 1 "Install Blueprint Framework"
+    item 2 "Upgrade Blueprint Framework"
+    item 3 "Uninstall Blueprint Framework"
+    item 4 "Fix 500 Error (Repair Permissions, Cache & Restart)"
+    item 0 "Back"
+    line
+    read -r -p "Select: " c || return 0
+    case "$c" in
+      1) run_action blueprint_install_framework; pause ;;
+      2) run_action blueprint_upgrade_framework; pause ;;
+      3) run_action blueprint_uninstall_framework; pause ;;
+      4) run_action blueprint_fix_500; pause ;;
+      0) return 0 ;;
+      *) warn "Invalid selection."; pause ;;
+    esac
+  done
+}
+
 blueprint_menu() {
   while true; do
     banner
@@ -2807,7 +2900,7 @@ blueprint_menu() {
     line
     read -r -p "Select: " c || return 0
     case "$c" in
-      1) run_action blueprint_install_framework; pause ;;
+      1) blueprint_framework_menu ;;
       2) blueprint_manage_menu "Theme" ;;
       3) blueprint_manage_menu "Extension" ;;
       4) run_action blueprint_install_hyperv; pause ;;
