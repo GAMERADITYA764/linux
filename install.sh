@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # =============================================================================
 # Gamer_Aditya (v2.0.0)
-# All-in-One Pterodactyl, Web & Tunnel Manager & VPS Administration Toolkit
+# Pterodactyl, Web & Tunnel Manager & VPS
 # Made by gamer_aditya764
 # Full support: Ubuntu 22.04/24.04, Debian 12/13. Basic tools: other Linux.
 # =============================================================================
@@ -2371,6 +2371,20 @@ blueprint_fix_500() {
   [[ -f "${PANEL_DIR}/artisan" ]] || { warn "Pterodactyl panel not found in ${PANEL_DIR}."; return 1; }
   panel_detect_php
 
+  local extfs="${PANEL_DIR}/.blueprint/extensions/blueprint/private/extensionfs.php"
+  if [[ ! -f "$extfs" ]] && grep -Rqs "ExtensionfsConfigProvider" "${PANEL_DIR}/app" "${PANEL_DIR}/config" "${PANEL_DIR}/bootstrap" 2>/dev/null; then
+    warn "Missing Blueprint file detected: ${extfs}"
+    if [[ -f "${PANEL_DIR}/blueprint.sh" && -f "${PANEL_DIR}/.blueprintrc" ]]; then
+      info "Attempting to re-run Blueprint initialization..."
+      (cd "$PANEL_DIR" && bash blueprint.sh) >>"$LOG_FILE" 2>&1 || true
+    fi
+    if [[ ! -f "$extfs" ]]; then
+      mkdir -p "$(dirname "$extfs")"
+      printf '<?php\n\nreturn [];\n' > "$extfs"
+      success "Created fallback ${extfs} to stop 500 crash."
+    fi
+  fi
+
   spin "Fixing panel ownership & permissions" bash -c "
     chown -R www-data:www-data '${PANEL_DIR}' &&
     find '${PANEL_DIR}/storage' '${PANEL_DIR}/bootstrap/cache' -type d -exec chmod 775 {} + &&
@@ -2423,8 +2437,7 @@ blueprint_install_framework() {
     rm -f "$tmp_gpg"
     echo "deb [arch=${ARCH} signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_22.x nodistro main" \
       > /etc/apt/sources.list.d/nodesource.list
-    spin "Updating APT & installing Node.js 22" bash -c "apt_update && apt_install nodejs" ||
-      { apt_update && apt_install nodejs; } || return 1
+    spin "Updating APT" apt_update && spin "Installing Node.js 22" apt_install nodejs || return 1
   fi
 
   cd "$PANEL_DIR" || return 1
@@ -2473,10 +2486,39 @@ blueprint_install_extensions() {
 
   shopt -s nullglob
   local files=("${ext_dir}"/*.blueprint)
+  if ((${#files[@]} == 0)); then
+    local search_dir
+    for search_dir in "$PANEL_DIR" /root /root/themes /tmp; do
+      [[ -d "$search_dir" && "$search_dir" != "$ext_dir" ]] || continue
+      local found=("${search_dir}"/*.blueprint)
+      if ((${#found[@]} > 0)); then
+        info "Found ${#found[@]} .blueprint file(s) in ${search_dir}."
+        ext_dir="$search_dir"
+        files=("${found[@]}")
+        break
+      fi
+    done
+  fi
   shopt -u nullglob
 
   if ((${#files[@]} == 0)); then
     warn "No .blueprint files found in ${ext_dir}."
+    if [[ -t 0 ]] && ask_yes_no "Enter another folder path or .blueprint URL?"; then
+      local custom_src=""
+      flush_input
+      read -r -p "Folder path or .blueprint URL: " custom_src || return 0
+      if [[ -d "$custom_src" ]]; then
+        blueprint_install_extensions "$custom_src" 0
+        return $?
+      elif [[ -f "$custom_src" || "$custom_src" =~ ^https?:// ]]; then
+        blueprint_install_single
+        return $?
+      else
+        warn "Not a valid folder, file, or URL."
+      fi
+    else
+      info "Put .blueprint files in your folder (or ${PANEL_DIR}) and run: sudo bash $0 --blueprint /path/to/folder"
+    fi
     return 0
   fi
 
@@ -2550,23 +2592,226 @@ blueprint_install_single() {
   fi
 }
 
-blueprint_menu() {
+blueprint_pick_installed() {
+  local _var="$1" ext_root="${PANEL_DIR}/.blueprint/extensions"
+  shopt -s nullglob
+  local dirs=("${ext_root}"/*/)
+  shopt -u nullglob
+  local -a names=()
+  local d n
+  for d in "${dirs[@]}"; do
+    n="$(basename "$d")"
+    [[ "$n" == "blueprint" ]] && continue
+    names+=("$n")
+  done
+  if ((${#names[@]} == 0)); then
+    warn "No installed Blueprint themes or extensions found."
+    return 1
+  fi
+  echo "Installed Blueprint themes / extensions:"
+  local i=1
+  for n in "${names[@]}"; do
+    printf '  %d) %s\n' "$i" "$n"
+    i=$((i + 1))
+  done
+  local ch=""
+  read -r -p "Select number (0 to cancel): " ch || return 1
+  [[ "$ch" =~ ^[0-9]+$ ]] && ((ch >= 1 && ch <= ${#names[@]})) || return 1
+  printf -v "$_var" '%s' "${names[$((ch - 1))]}"
+}
+
+blueprint_uninstall_item() {
+  local label="$1" target=""
+  need_root || return 1
+  [[ -f "${PANEL_DIR}/artisan" ]] || { error "Pterodactyl panel not found in ${PANEL_DIR}."; return 1; }
+  have blueprint || { error "Blueprint is not installed."; return 1; }
+
+  blueprint_pick_installed target || return 0
+  ask_yes_no "Uninstall ${label} '${target}'?" || { info "Cancelled."; return 0; }
+
+  cd "$PANEL_DIR" || return 1
+  if blueprint -remove "$target"; then
+    blueprint_fix_500
+    success "${label} '${target}' uninstalled."
+  else
+    blueprint_fix_500 || true
+    error "Failed to uninstall '${target}'."
+    return 1
+  fi
+}
+
+blueprint_update_item() {
+  local label="$1" target=""
+  need_root || return 1
+  [[ -f "${PANEL_DIR}/artisan" ]] || { error "Pterodactyl panel not found in ${PANEL_DIR}."; return 1; }
+  have blueprint || { error "Blueprint is not installed."; return 1; }
+
+  blueprint_pick_installed target || return 0
+
+  # Look for a matching .blueprint file first, or ask for path/URL
+  local src="" search_dir
+  shopt -s nullglob
+  for search_dir in "$PWD" "$PANEL_DIR" /root /root/themes /tmp; do
+    if [[ -f "${search_dir}/${target}.blueprint" ]]; then
+      src="${search_dir}/${target}.blueprint"
+      break
+    fi
+  done
+  shopt -u nullglob
+
+  if [[ -n "$src" ]]; then
+    info "Found matching file: ${src}"
+    ask_yes_no "Update '${target}' using ${src}?" || src=""
+  fi
+
+  if [[ -z "$src" ]]; then
+    flush_input
+    read -r -p "Path or URL to updated ${target}.blueprint (q to cancel): " src || return 0
+    [[ -z "$src" || "$src" == q ]] && return 0
+  fi
+
+  if [[ "$src" =~ ^https?:// ]]; then
+    local tmp_file="${PANEL_DIR}/${target}.blueprint"
+    spin "Downloading ${target}.blueprint" curl -fL --retry 3 --connect-timeout 20 -o "$tmp_file" "$src" ||
+      { rm -f "$tmp_file"; error "Download failed."; return 1; }
+    src="$tmp_file"
+  fi
+
+  [[ -f "$src" ]] || { error "File not found: ${src}"; return 1; }
+  local fname
+  fname="$(basename "$src" .blueprint)"
+  [[ "$src" -ef "${PANEL_DIR}/${fname}.blueprint" ]] || cp "$src" "${PANEL_DIR}/"
+
+  cd "$PANEL_DIR" || return 1
+  if blueprint -i "$fname"; then
+    blueprint_fix_500
+    success "${label} '${target}' updated."
+  else
+    blueprint_fix_500 || true
+    error "Failed to update '${target}'."
+    return 1
+  fi
+}
+
+blueprint_upgrade_framework() {
+  need_root || return 1
+  [[ -f "${PANEL_DIR}/artisan" ]] || { error "Pterodactyl panel not found in ${PANEL_DIR}."; return 1; }
+  have blueprint || { error "Blueprint is not installed."; return 1; }
+  cd "$PANEL_DIR" || return 1
+  if blueprint -upgrade; then
+    blueprint_fix_500
+    success "Blueprint Framework upgraded."
+  else
+    blueprint_fix_500 || true
+    error "Blueprint upgrade failed."
+    return 1
+  fi
+}
+
+blueprint_install_by_type() {
+  local label="$1"
+  need_root || return 1
+  [[ -f "${PANEL_DIR}/artisan" ]] || { error "Pterodactyl panel not found in ${PANEL_DIR}. Install the panel first."; return 1; }
+
+  echo "Install ${label} from:"
+  item 1 "Folder of .blueprint files (like ptero.sh)"
+  item 2 "Single .blueprint file path or URL"
+  item 0 "Cancel"
+  read -r -p "Choice [1]: " mode
+  case "${mode:-1}" in
+    1) blueprint_install_extensions ;;
+    2) blueprint_install_single ;;
+    0) return 0 ;;
+    *) warn "Invalid selection."; return 1 ;;
+  esac
+}
+
+blueprint_manage_menu() {
+  local label="$1"
   while true; do
     banner
-    echo "${BOLD}PTERODACTYL THEMES & BLUEPRINT${RESET}  $(badge_cmd blueprint)"
-    item 1 "Install Blueprint + All .blueprint Themes/Extensions (folder)"
-    item 2 "Install Blueprint Framework only"
-    item 3 "Install Single .blueprint Theme / Extension (path or URL)"
-    item 4 "Fix 500 Error (Repair Permissions, Cache & Restart)"
+    echo "${BOLD}PTERODACTYL ${label^^} MANAGER${RESET}  $(badge_cmd blueprint)"
+    item 1 "Install ${label} (folder or .blueprint file/URL)"
+    item 2 "Uninstall ${label} (select installed)"
+    item 3 "Update ${label} (select installed)"
+    if [[ "$label" == "Extension" ]]; then
+      item 4 "Upgrade Blueprint Framework"
+    fi
     item 0 "Back"
     line
     read -r -p "Select: " c || return 0
     case "$c" in
-      1) run_action blueprint_install_extensions; pause ;;
-      2) run_action blueprint_install_framework; pause ;;
-      3) run_action blueprint_install_single; pause ;;
-      4) run_action blueprint_fix_500; pause ;;
+      1) run_action blueprint_install_by_type "$label"; pause ;;
+      2) run_action blueprint_uninstall_item "$label"; pause ;;
+      3) run_action blueprint_update_item "$label"; pause ;;
+      4) [[ "$label" == "Extension" ]] && { run_action blueprint_upgrade_framework; pause; } || { warn "Invalid selection."; pause; } ;;
       0) return 0 ;;
+      *) warn "Invalid selection."; pause ;;
+    esac
+  done
+}
+
+blueprint_install_hyperv() {
+  need_root || return 1
+  [[ -f "${PANEL_DIR}/artisan" ]] || { error "Pterodactyl panel not found in ${PANEL_DIR}. Install the panel first."; return 1; }
+
+  if ! have blueprint || [[ ! -f "${PANEL_DIR}/.blueprintrc" ]]; then
+    info "Blueprint is not installed yet. Installing Blueprint Framework first..."
+    blueprint_install_framework || return 1
+  fi
+
+  local found_file="" search_dir
+  shopt -s nullglob nocaseglob
+  for search_dir in "$PWD" "$PANEL_DIR" /root /root/themes /tmp; do
+    [[ -d "$search_dir" ]] || continue
+    local matches=("${search_dir}"/*hyper*.blueprint)
+    if ((${#matches[@]} > 0)); then
+      found_file="${matches[0]}"
+      break
+    fi
+  done
+  shopt -u nullglob nocaseglob
+
+  if [[ -n "$found_file" ]]; then
+    info "Found Hyper V file: ${found_file}"
+    if ask_yes_no "Install $(basename "$found_file")?"; then
+      local name
+      name="$(basename "$found_file" .blueprint)"
+      [[ "$found_file" -ef "${PANEL_DIR}/${name}.blueprint" ]] || cp "$found_file" "${PANEL_DIR}/"
+      cd "$PANEL_DIR" || return 1
+      if blueprint -i "$name"; then
+        blueprint_fix_500
+        success "Hyper V (${name}) installed."
+        return 0
+      else
+        blueprint_fix_500 || true
+        error "Failed to install ${name}."
+        return 1
+      fi
+    fi
+  fi
+
+  info "Place your Hyper V .blueprint file in ${PANEL_DIR} or provide its path/URL below."
+  blueprint_install_single
+}
+
+blueprint_menu() {
+  while true; do
+    banner
+    echo "${BOLD}PTERODACTYL THEMES & BLUEPRINT${RESET}  $(badge_cmd blueprint)"
+    item 1 "Blueprint"
+    item 2 "Theme"
+    item 3 "Extension"
+    item 4 "Hyper V"
+    item 5 "Exit"
+    line
+    read -r -p "Select: " c || return 0
+    case "$c" in
+      1) run_action blueprint_install_framework; pause ;;
+      2) blueprint_manage_menu "Theme" ;;
+      3) blueprint_manage_menu "Extension" ;;
+      4) run_action blueprint_install_hyperv; pause ;;
+      5|0) return 0 ;;
       *) warn "Invalid selection."; pause ;;
     esac
   done
@@ -3584,13 +3829,13 @@ main_menu() {
     item 5 "Network & DNS"
     item 6 "Proxmox VE           Debian PVE, vmbr1, DHCP $(badge_cmd pveversion)"
     item 7 "Security             UFW, Fail2ban, SSH"
-    section "SERVER"
+    section "VPS & SERVER"
     item 8 "VPS Diagnostics"
-    item 9 "Installed Overview"
-    item 10 "Backup & Restore"
-    item 11 "Service Manager"
-    item 12 "System Cleanup"
-    item 13 "KVM Virtual Machines $(badge_cmd "$(kvm_qemu_bin)")"
+    item 9 "KVM Virtual Machines $(badge_cmd "$(kvm_qemu_bin)")"
+    item 10 "Installed Overview"
+    item 11 "Backup & Restore"
+    item 12 "Service Manager"
+    item 13 "System Cleanup"
     echo
     item 0 "Exit"
     line
@@ -3604,11 +3849,11 @@ main_menu() {
       6)  proxmox_menu ;;
       7)  security_menu ;;
       8)  run_action vps_diagnostics; pause ;;
-      9)  run_action installed_overview; pause ;;
-      10) backup_menu ;;
-      11) service_menu ;;
-      12) run_action system_cleanup; pause ;;
-      13) kvm_menu ;;
+      9)  kvm_menu ;;
+      10) run_action installed_overview; pause ;;
+      11) backup_menu ;;
+      12) service_menu ;;
+      13) run_action system_cleanup; pause ;;
       0)  echo "Thank you for using ${APP_NAME}."; exit 0 ;;
       *)  warn "Invalid selection."; pause ;;
     esac
