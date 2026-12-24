@@ -1072,15 +1072,27 @@ security_menu() {
 
 # ---------------------------- Pterodactyl Wings -----------------------------
 
+detect_wings_bin() {
+  local b
+  for b in "${WINGS_BIN:-}" "$(command -v wings 2>/dev/null || true)" /usr/local/bin/wings /usr/bin/wings /bin/wings; do
+    [[ -n "$b" && -x "$b" ]] && { WINGS_BIN="$b"; return 0; }
+  done
+  WINGS_BIN="/usr/local/bin/wings"
+  return 1
+}
+
 install_wings_binary() {
   need_root || return 1
-  local url tmp wtag
+  local url tmp wtag target_bin
   wtag="$(latest_v1 wings)"
   [[ -n "$wtag" ]] || { error "Could not find a Wings release."; return 1; }
   case "$ARCH" in
     amd64) url="https://github.com/pterodactyl/wings/releases/download/${wtag}/wings_linux_amd64" ;;
     arm64) url="https://github.com/pterodactyl/wings/releases/download/${wtag}/wings_linux_arm64" ;;
   esac
+  detect_wings_bin >/dev/null 2>&1 || true
+  target_bin="$WINGS_BIN"
+
   tmp="$(mktemp)"
   info "Downloading Pterodactyl Wings ${wtag} for ${ARCH}..."
   if have curl; then
@@ -1097,19 +1109,23 @@ install_wings_binary() {
     wings_action stop >/dev/null 2>&1 || true
   fi
 
-  install -o root -g root -m 0755 "$tmp" "$WINGS_BIN" ||
+  install -o root -g root -m 0755 "$tmp" "$target_bin" ||
     { rm -f "$tmp"; error "Could not install Wings."; return 1; }
   rm -f "$tmp"
+  WINGS_BIN="$target_bin"
   "$WINGS_BIN" --version 2>/dev/null || "$WINGS_BIN" version 2>/dev/null || true
   success "Wings binary (${wtag}) installed at ${WINGS_BIN}."
-  if ((was_running)); then
+
+  # Automatically ensure wings.service (or non-systemd runner) is created, enabled, and started
+  wings_setup_service 1 || warn "Wings binary installed, but service setup had warnings."
+  if ((was_running)) && ! svc_is_active wings.service; then
     wings_action start || true
   fi
 }
 
 wings_configure_interactive() {
   need_root || return 1
-  [[ -x "$WINGS_BIN" ]] || { warn "Install Wings binary first (option 1)."; return 1; }
+  detect_wings_bin || { warn "Install Wings binary first (option 1)."; return 1; }
   mkdir -p /etc/pterodactyl
 
   echo "${BOLD}Configure Wings (${WINGS_CONFIG})${RESET}"
@@ -1175,42 +1191,68 @@ wings_configure_interactive() {
 }
 
 wings_setup_service() {
+  local auto_mode="${1:-0}"
   need_root || return 1
-  if [[ ! -x "$WINGS_BIN" ]]; then
-    warn "Install Wings binary first (option 1)."
-    return 1
-  fi
+  detect_wings_bin || { warn "Install Wings binary first (option 1)."; return 1; }
+
   if ! have docker; then
     warn "Docker is not installed yet (required by Wings)."
-    if ask_yes_no "Install Docker now?"; then
+    if ((auto_mode == 0)) && ask_yes_no "Install Docker now?"; then
       install_docker || return 1
+    elif ((auto_mode == 1)); then
+      install_docker || warn "Docker installation failed; Wings needs Docker to run."
     fi
   fi
 
   mkdir -p /etc/pterodactyl
   if [[ ! -s "$WINGS_CONFIG" ]]; then
     warn "Wings config.yml is missing at ${WINGS_CONFIG}."
-    if ask_yes_no "Configure Wings now (paste Panel Auto-Deploy command or config.yml)?"; then
+    if [[ -t 0 ]] && ask_yes_no "Configure Wings now (paste Panel Auto-Deploy command or config.yml)?"; then
       wings_configure_interactive || true
     fi
-    if [[ ! -s "$WINGS_CONFIG" ]]; then
+    if [[ ! -s "$WINGS_CONFIG" ]] && ((auto_mode == 0)); then
       ask_yes_no "Create Wings service anyway without config.yml?" || return 0
     fi
   fi
 
   if has_systemd; then
-    cat > "$WINGS_SERVICE" <<'EOF'
+    local existing_unit=""
+    if [[ -f "$WINGS_SERVICE" ]]; then
+      existing_unit="$WINGS_SERVICE"
+    elif [[ -f "/lib/systemd/system/wings.service" ]]; then
+      existing_unit="/lib/systemd/system/wings.service"
+    fi
+
+    local write_unit=1
+    if [[ -n "$existing_unit" ]]; then
+      if grep -qF "ExecStart=${WINGS_BIN}" "$existing_unit" 2>/dev/null; then
+        info "Existing Wings service found at ${existing_unit} (already points to ${WINGS_BIN})."
+        if ((auto_mode == 0)) && ! ask_yes_no "Overwrite existing ${existing_unit}?"; then
+          write_unit=0
+        fi
+      else
+        warn "Existing ${existing_unit} points to a different binary; backing up and updating."
+      fi
+      if ((write_unit)); then
+        mkdir -p "$BACKUP_DIR"
+        cp -a "$existing_unit" "${BACKUP_DIR}/wings.service.$(date +%Y%m%d-%H%M%S).bak"
+      fi
+    fi
+
+    if ((write_unit)); then
+      cat > "$WINGS_SERVICE" <<EOF
 [Unit]
 Description=Pterodactyl Wings Daemon
-After=docker.service
-Wants=docker.service
+After=docker.service network-online.target
+Wants=docker.service network-online.target
 
 [Service]
 User=root
 WorkingDirectory=/etc/pterodactyl
 LimitNOFILE=4096
-PIDFile=/var/run/wings/daemon.pid
-ExecStart=/usr/local/bin/wings
+RuntimeDirectory=wings
+RuntimeDirectoryMode=0755
+ExecStart=${WINGS_BIN}
 Restart=on-failure
 StartLimitInterval=180
 StartLimitBurst=30
@@ -1219,23 +1261,30 @@ RestartSec=5s
 [Install]
 WantedBy=multi-user.target
 EOF
+    fi
+
     systemctl daemon-reload
-    systemctl enable wings >>"$LOG_FILE" 2>&1
+    systemctl enable wings >>"$LOG_FILE" 2>&1 || true
     if [[ -s "$WINGS_CONFIG" ]]; then
       if have docker && ! docker info >/dev/null 2>&1; then
         svc_up docker >>"$LOG_FILE" 2>&1 || true
       fi
       systemctl restart wings || { error "Wings did not start. Check option 8 (logs)."; return 1; }
-      success "Wings systemd service configured and started."
+      success "Wings systemd service configured, enabled, and started."
     else
-      warn "Service enabled but not started because ${WINGS_CONFIG} is missing."
+      warn "Wings service created & enabled, but not started because ${WINGS_CONFIG} is missing."
+      info "Once ${WINGS_CONFIG} is saved, run: systemctl start wings"
     fi
     return 0
   fi
 
   local runner
   runner="$(daemon_runner_path wings)"
-  cat > "$runner" <<EOF
+  if [[ -f "$runner" ]] && grep -qF "\"${WINGS_BIN}\"" "$runner" 2>/dev/null; then
+    info "Existing non-systemd Wings runner found at ${runner}."
+  else
+    [[ -f "$runner" ]] && { mkdir -p "$BACKUP_DIR"; cp -a "$runner" "${BACKUP_DIR}/gamer-wings-run.$(date +%Y%m%d-%H%M%S).bak"; }
+    cat > "$runner" <<EOF
 #!/usr/bin/env bash
 cd /etc/pterodactyl || exit 1
 mkdir -p /var/run/wings /run/wings
@@ -1244,7 +1293,8 @@ while true; do
   sleep 5
 done
 EOF
-  chmod 755 "$runner"
+    chmod 755 "$runner"
+  fi
   daemon_setup_ctl wings
   if [[ -s "$WINGS_CONFIG" ]]; then
     if have docker && ! docker info >/dev/null 2>&1; then
@@ -1259,6 +1309,7 @@ EOF
 
 wings_action() {
   local act="$1"
+  detect_wings_bin >/dev/null 2>&1 || true
   if [[ "$act" == start || "$act" == restart ]]; then
     [[ -x "$WINGS_BIN" ]] || { warn "Install Wings binary first (option 1)."; return 1; }
     [[ -s "$WINGS_CONFIG" ]] || { warn "Wings config.yml is missing at ${WINGS_CONFIG}. Configure it first (option 3 or 9)."; return 1; }
@@ -1269,6 +1320,11 @@ wings_action() {
     if ! docker info >/dev/null 2>&1; then
       info "Starting Docker..."
       svc_up docker >>"$LOG_FILE" 2>&1 || warn "Docker could not be started automatically."
+    fi
+    if has_systemd && ! svc_exists wings.service; then
+      info "wings.service not found; creating it automatically..."
+      wings_setup_service 1 || return 1
+      return 0
     fi
   fi
 
@@ -4017,6 +4073,7 @@ Usage:
   sudo bash $0 --panel-restart      Restart Pterodactyl Panel services
   sudo bash $0 --panel-fix          Fix Blueprint / Panel 500 error (permissions & cache)
   sudo bash $0 --blueprint          Install Blueprint Framework
+  sudo bash $0 --wings              Install Wings & configure/start service
   sudo bash $0 --ssl                Setup Nginx + SSL (Let's Encrypt or Self-Signed)
   sudo bash $0 --tunnel             Connect Cloudflare Tunnel
   sudo bash $0 --docker             Install Docker & Docker Compose
@@ -4060,6 +4117,7 @@ main() {
 
   case "${1:-}" in
     --blueprint)     blueprint_install_framework; exit $? ;;
+    --wings)         ensure_dependencies_once && install_wings_binary; exit $? ;;
     --proxmox)       proxmox_install; exit $? ;;
     --proxmox-repos) proxmox_fix_repos; exit $? ;;
     --proxmox-vmbr1) proxmox_setup_vmbr1; exit $? ;;
