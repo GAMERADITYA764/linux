@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # =============================================================================
 # Gamer_Aditya (v2.0.0)
-# All-in-One Pterodactyl, Web & Tunnel Manager & VPS Administration Toolkit
+# Pterodactyl, Web & Tunnel Manager & VPS
 # Made by gamer_aditya764
 # Full support: Ubuntu 22.04/24.04, Debian 12/13. Basic tools: other Linux.
 # =============================================================================
