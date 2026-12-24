@@ -273,6 +273,17 @@ daemon_remove_ctl() {
   rm -f "$ctl" "$runner" "$pidfile"
 }
 
+svc_resolve_sysv_name() {
+  local n="$1"
+  if [[ "$n" == "mariadb" && ! -e /etc/init.d/mariadb && -e /etc/init.d/mysql ]]; then
+    echo "mysql"
+  elif [[ "$n" == "mysql" && ! -e /etc/init.d/mysql && -e /etc/init.d/mariadb ]]; then
+    echo "mariadb"
+  else
+    echo "$n"
+  fi
+}
+
 svc_is_active() {
   local name="${1%.service}"
   if has_systemd; then
@@ -284,11 +295,13 @@ svc_is_active() {
       daemon_is_running "$name" && return 0
       ;;
   esac
+  local resolved
+  resolved="$(svc_resolve_sysv_name "$name")"
   case "$(init_system)" in
-    openrc) rc-service "$name" status >/dev/null 2>&1 ;;
+    openrc) rc-service "$resolved" status >/dev/null 2>&1 ;;
     sysv)
-      service "$name" status >/dev/null 2>&1 && return 0
-      pgrep -x "$name" >/dev/null 2>&1
+      service "$resolved" status >/dev/null 2>&1 && return 0
+      pgrep -x "$name" >/dev/null 2>&1 || pgrep -x "$resolved" >/dev/null 2>&1
       ;;
     *) pgrep -x "$name" >/dev/null 2>&1 ;;
   esac
@@ -305,12 +318,14 @@ svc_exists() {
       [[ -x "$(daemon_runner_path "$name")" ]] && return 0
       ;;
   esac
-  [[ -e "/etc/init.d/${name}" ]]
+  local resolved
+  resolved="$(svc_resolve_sysv_name "$name")"
+  [[ -e "/etc/init.d/${resolved}" ]]
 }
 
 # Start services with systemd, OpenRC, or SysVinit (+ enable auto-start).
 svc_start() {
-  local n init_sys
+  local n init_sys resolved
   init_sys="$(init_system)"
   for n in "$@"; do
     case "$init_sys" in
@@ -319,12 +334,14 @@ svc_start() {
         systemctl restart "$n" || return 1
         ;;
       openrc)
-        rc-update add "$n" default >>"$LOG_FILE" 2>&1 || true
-        rc-service "$n" restart || return 1
+        resolved="$(svc_resolve_sysv_name "$n")"
+        rc-update add "$resolved" default >>"$LOG_FILE" 2>&1 || true
+        rc-service "$resolved" restart || return 1
         ;;
       sysv)
-        have update-rc.d && update-rc.d "$n" defaults >>"$LOG_FILE" 2>&1 || true
-        service "$n" restart || service "$n" start || return 1
+        resolved="$(svc_resolve_sysv_name "$n")"
+        have update-rc.d && update-rc.d "$resolved" defaults >>"$LOG_FILE" 2>&1 || true
+        service "$resolved" restart || service "$resolved" start || return 1
         ;;
       *)
         return 1
@@ -1357,6 +1374,7 @@ backup_collect_paths() {
   local -a candidates=(
     "etc/ssh" "etc/cloudflared" "root/.cloudflared"
     "etc/pterodactyl" "etc/ufw" "etc/fail2ban" "etc/systemd/system"
+    "etc/nginx" "etc/certs"
   )
   local p
   for p in "${candidates[@]}"; do
@@ -1498,6 +1516,7 @@ overview_row() {
 }
 
 installed_overview() {
+  detect_panel_dir >/dev/null 2>&1 || true
   banner
   echo "${BOLD}INSTALLED SOFTWARE & SERVICES${RESET}"
   echo "  Init system: $(init_system)"
@@ -1764,10 +1783,73 @@ utilities_menu() {
   done
 }
 
-PANEL_DIR="/var/www/pterodactyl"
+PANEL_DIR="${PANEL_DIR:-${PTERODACTYL_DIRECTORY:-/var/www/pterodactyl}}"
 PANEL_INSTALL_PID="${STATE_DIR}/panel-install.pid"
 PANEL_INSTALL_STATUS="${STATE_DIR}/panel-install.status"
 PANEL_INSTALL_LOG="${LOG_DIR}/panel-install.log"
+
+is_panel_dir() {
+  local d="${1:-}"
+  [[ -n "$d" && -f "${d}/artisan" ]] || return 1
+  grep -qi "pterodactyl" "${d}/config/app.php" "${d}/composer.json" 2>/dev/null
+}
+
+# Auto-detect Pterodactyl Panel directory across env, common paths, Nginx, and pteroq.
+detect_panel_dir() {
+  local cand
+  for cand in "${PANEL_DIR:-}" "${PTERODACTYL_DIRECTORY:-}" \
+              /var/www/pterodactyl /var/www/panel /app /opt/pterodactyl /srv/pterodactyl; do
+    if is_panel_dir "$cand"; then
+      PANEL_DIR="${cand%/}"
+      export PTERODACTYL_DIRECTORY="$PANEL_DIR"
+      return 0
+    fi
+  done
+
+  local f root_dir parent_dir
+  for f in /etc/nginx/sites-enabled/* /etc/nginx/sites-available/* /etc/nginx/conf.d/*.conf; do
+    [[ -f "$f" ]] || continue
+    while IFS= read -r root_dir; do
+      root_dir="${root_dir%/public}"
+      root_dir="${root_dir%/}"
+      if is_panel_dir "$root_dir"; then
+        PANEL_DIR="$root_dir"
+        export PTERODACTYL_DIRECTORY="$PANEL_DIR"
+        return 0
+      fi
+    done < <(sed -n 's/^[[:space:]]*root[[:space:]]\+\([^;[:space:]]\+\);.*/\1/p' "$f" 2>/dev/null)
+  done
+
+  for f in "${SYSTEMD_DIR}/pteroq.service" "$(daemon_runner_path pteroq)"; do
+    [[ -f "$f" ]] || continue
+    parent_dir="$(sed -n 's/.* \([^[:space:]]\+\)\/artisan .*/\1/p' "$f" 2>/dev/null | head -n 1)"
+    if is_panel_dir "$parent_dir"; then
+      PANEL_DIR="$parent_dir"
+      export PTERODACTYL_DIRECTORY="$PANEL_DIR"
+      return 0
+    fi
+  done
+
+  return 1
+}
+
+require_panel_dir() {
+  detect_panel_dir && return 0
+  warn "Pterodactyl Panel was not found in default locations."
+  if [[ -t 0 ]]; then
+    local custom=""
+    flush_input
+    read -r -p "Enter Panel directory path (or q to cancel): " custom || return 1
+    custom="${custom%/}"
+    if [[ -n "$custom" && "$custom" != q ]] && is_panel_dir "$custom"; then
+      PANEL_DIR="$custom"
+      export PTERODACTYL_DIRECTORY="$PANEL_DIR"
+      return 0
+    fi
+  fi
+  error "Pterodactyl panel not found. Install the panel first or set PANEL_DIR."
+  return 1
+}
 
 # Newest stable release for a given major version (e.g. 1 or 2).
 latest_release() {
@@ -1954,15 +2036,43 @@ RUN
   daemon_start_bg pteroq
 }
 
+_pteroq_systemd_restart() {
+  systemctl enable pteroq >/dev/null 2>&1 || true
+  systemctl restart pteroq
+}
+
+_panel_fix_perms() {
+  chown -R www-data:www-data "$PANEL_DIR" &&
+  find "${PANEL_DIR}/storage" "${PANEL_DIR}/bootstrap/cache" -type d -exec chmod 775 {} + &&
+  find "${PANEL_DIR}/storage" "${PANEL_DIR}/bootstrap/cache" -type f -exec chmod 664 {} + &&
+  chmod -R 755 "${PANEL_DIR}/storage" "${PANEL_DIR}/bootstrap/cache"
+}
+
+_panel_clear_caches() {
+  cd "$PANEL_DIR" || return 1
+  rm -f "${PANEL_DIR}/storage/framework/down" "${PANEL_DIR}/storage/framework/maintenance.php" 2>/dev/null || true
+  "php${PHP_VER}" artisan up >/dev/null 2>&1 || true
+  "php${PHP_VER}" artisan view:clear &&
+  "php${PHP_VER}" artisan config:clear &&
+  "php${PHP_VER}" artisan cache:clear &&
+  "php${PHP_VER}" artisan route:clear &&
+  "php${PHP_VER}" artisan optimize:clear
+}
+
 panel_repair() {
-  PHP_VER="$(php -r 'echo PHP_MAJOR_VERSION.".".PHP_MINOR_VERSION;' 2>/dev/null)"
-  [[ "$PHP_VER" =~ ^8\.[2345]$ ]] || PHP_VER="8.3"
-  info "Panel found ($(panel_installed_version)). Repairing it (your data and key are kept)."
+  require_panel_dir || return 1
+  panel_detect_php
+  info "Panel found at ${PANEL_DIR} ($(panel_installed_version)). Repairing it (your data and key are kept)."
+  rm -f "${PANEL_DIR}/storage/framework/down" "${PANEL_DIR}/storage/framework/maintenance.php" 2>/dev/null || true
+  if grep -RqsE "ExtensionfsConfigProvider|BlueprintBaseLibrary" "${PANEL_DIR}/app" "${PANEL_DIR}/config" "${PANEL_DIR}/bootstrap" 2>/dev/null; then
+    blueprint_ensure_files
+  fi
   spin "Starting cron" svc_up cron || warn "Cron did not start."
   spin "Starting services" svc_up mariadb redis-server nginx "php${PHP_VER}-fpm" &&
   spin "Checking Composer" install_composer &&
   spin "Repairing panel files" panel_composer &&
-  spin "Clearing cache" panel_art optimize:clear &&
+  spin "Fixing permissions" _panel_fix_perms &&
+  spin "Clearing cache" _panel_clear_caches &&
   spin "Updating database" panel_art migrate --seed --force &&
   spin "Restarting services" panel_services &&
   spin "Restarting web server" svc_up "php${PHP_VER}-fpm" nginx ||
@@ -2081,7 +2191,7 @@ panel_detect_php() {
 
 panel_restart() {
   need_root || return 1
-  [[ -f "${PANEL_DIR}/artisan" ]] || { warn "No Pterodactyl Panel found in ${PANEL_DIR}."; return 1; }
+  require_panel_dir || return 1
   panel_detect_php
   mkdir -p /run/php
   chown www-data:www-data /run/php 2>/dev/null || true
@@ -2092,7 +2202,7 @@ panel_restart() {
   spin "Restarting database and Redis" svc_up mariadb redis-server || return 1
   spin "Restarting PHP-FPM and Nginx" svc_up "php${PHP_VER}-fpm" nginx || return 1
   if has_systemd; then
-    spin "Restarting queue worker (pteroq)" bash -c 'systemctl enable pteroq >/dev/null 2>&1 || true; systemctl restart pteroq' || return 1
+    spin "Restarting queue worker (pteroq)" _pteroq_systemd_restart || return 1
   else
     spin "Restarting queue worker (pteroq)" daemon_start_bg pteroq || {
       panel_services || return 1
@@ -2101,9 +2211,146 @@ panel_restart() {
   success "Pterodactyl Panel restarted."
 }
 
+panel_update() {
+  need_root || return 1
+  need_apt || return 1
+  require_panel_dir || return 1
+  panel_detect_php
+
+  local cur_ver target_major="1" target_tag=""
+  cur_ver="$(panel_installed_version)"
+  info "Detected Panel at ${PANEL_DIR} (version: ${cur_ver})."
+  if [[ "$cur_ver" == 2.* || "$cur_ver" == v2.* ]]; then
+    target_major="2"
+  fi
+
+  echo "Select target version for update:"
+  item 1 "Latest Panel v1.x"
+  item 2 "Latest Panel v2.x"
+  item 0 "Cancel"
+  read -r -p "Choice [${target_major}]: " uchoice
+  case "${uchoice:-$target_major}" in
+    1) target_major="1" ;;
+    2) target_major="2" ;;
+    0) return 0 ;;
+    *) warn "Invalid selection."; return 1 ;;
+  esac
+
+  info "Checking latest Panel v${target_major} release..."
+  target_tag="$(latest_release panel "$target_major")"
+  [[ -n "$target_tag" ]] || { error "Could not find a Panel v${target_major} release."; return 1; }
+  info "Target release: ${target_tag}"
+
+  if [[ "$target_major" == "2" ]] && [[ "${PHP_VER}" == "8.2" ]]; then
+    warn "Panel v2 requires PHP 8.3+ (current: ${PHP_VER}). Installing PHP 8.3..."
+    panel_packages 2 || { error "Failed to upgrade PHP for Panel v2."; return 1; }
+    panel_detect_php
+  fi
+
+  local free_kb
+  free_kb="$(df -Pk "$PANEL_DIR" 2>/dev/null | awk 'NR==2 {print $4}')"
+  if [[ "$free_kb" =~ ^[0-9]+$ ]] && ((free_kb < 1048576)); then
+    warn "Less than 1 GB free disk space at ${PANEL_DIR}."
+    ask_yes_no "Continue anyway?" || return 0
+  fi
+
+  ask_yes_no "Back up and update Panel (${cur_ver} -> ${target_tag})?" || return 0
+
+  local stamp bak_file db_bak db=""
+  stamp="$(date +%Y%m%d-%H%M%S)"
+  mkdir -p "$BACKUP_DIR"
+  bak_file="${BACKUP_DIR}/panel-update-${stamp}.tar.gz"
+  db_bak="${BACKUP_DIR}/panel-db-${stamp}.sql"
+
+  spin "Backing up panel files" tar --exclude=node_modules -czf "$bak_file" -C "$(dirname "$PANEL_DIR")" "$(basename "$PANEL_DIR")" || {
+    error "Backup failed. Update aborted."
+    return 1
+  }
+  chmod 600 "$bak_file"
+
+  if [[ -f "${PANEL_DIR}/.env" ]] && have mysqldump; then
+    db="$(env_value DB_DATABASE "${PANEL_DIR}/.env")"
+    if valid_name "$db"; then
+      svc_up mariadb >>"$LOG_FILE" 2>&1 || true
+      spin "Backing up database (${db})" bash -c "mysqldump --single-transaction '${db}' > '${db_bak}'" || {
+        warn "Database backup failed; continuing with file backup only."
+        rm -f "$db_bak"
+      }
+      [[ -f "$db_bak" ]] && chmod 600 "$db_bak"
+    fi
+  fi
+
+  local tmp_tar
+  tmp_tar="$(mktemp)"
+  if ! spin "Downloading Panel ${target_tag}" curl -fL --retry 3 --retry-delay 2 --connect-timeout 20 -o "$tmp_tar" \
+       "https://github.com/pterodactyl/panel/releases/download/${target_tag}/panel.tar.gz"; then
+    rm -f "$tmp_tar"
+    error "Download failed. Nothing changed."
+    return 1
+  fi
+  if ! tar -tzf "$tmp_tar" >/dev/null 2>&1; then
+    rm -f "$tmp_tar"
+    error "Downloaded archive is corrupted. Nothing changed."
+    return 1
+  fi
+
+  _panel_update_rollback() {
+    error "Update failed! Rolling back to backup..."
+    tar -xzpf "$bak_file" -C "$(dirname "$PANEL_DIR")" >>"$LOG_FILE" 2>&1 || true
+    if [[ -n "$db" && -s "$db_bak" ]] && have mysql; then
+      mysql "$db" < "$db_bak" >>"$LOG_FILE" 2>&1 || true
+    fi
+    _panel_fix_perms >>"$LOG_FILE" 2>&1 || true
+    _panel_clear_caches >>"$LOG_FILE" 2>&1 || true
+    panel_restart >>"$LOG_FILE" 2>&1 || true
+    warn "Rollback completed. Backup preserved at: ${bak_file}"
+  }
+
+  local had_bp=0
+  blueprint_is_installed && had_bp=1
+
+  panel_art down >>"$LOG_FILE" 2>&1 || true
+
+  if ! spin "Extracting Panel ${target_tag}" tar -xzf "$tmp_tar" -C "$PANEL_DIR"; then
+    rm -f "$tmp_tar"
+    _panel_update_rollback
+    return 1
+  fi
+  rm -f "$tmp_tar"
+
+  if ! spin "Checking Composer" install_composer ||
+     ! spin "Updating Panel dependencies" panel_composer ||
+     ! spin "Running database migrations" panel_art migrate --seed --force; then
+    _panel_update_rollback
+    return 1
+  fi
+
+  if ((had_bp)); then
+    if [[ "$target_major" == "1" ]]; then
+      info "Refreshing Blueprint after Panel update..."
+      blueprint_ensure_files
+      if have blueprint; then
+        (cd "$PANEL_DIR" && PTERODACTYL_DIRECTORY="$PANEL_DIR" blueprint -upgrade) >>"$LOG_FILE" 2>&1 || true
+      fi
+    else
+      warn "Panel v2 detected: Blueprint may not be compatible with v2."
+    fi
+  fi
+
+  spin "Fixing permissions" _panel_fix_perms &&
+  spin "Clearing caches & bringing panel online" _panel_clear_caches &&
+  spin "Updating services" panel_services &&
+  panel_restart || {
+    _panel_update_rollback
+    return 1
+  }
+
+  success "Panel updated to $(panel_installed_version) (${target_tag}). Backup: ${bak_file}"
+}
+
 panel_admin_add() {
   need_root || return 1
-  [[ -f "${PANEL_DIR}/artisan" ]] || { warn "No Pterodactyl Panel found in ${PANEL_DIR}."; return 1; }
+  require_panel_dir || return 1
   panel_detect_php
 
   local email="" username="" first="Admin" last="User" pass=""
@@ -2132,7 +2379,7 @@ panel_admin_add() {
 
 panel_admin_remove() {
   need_root || return 1
-  [[ -f "${PANEL_DIR}/artisan" ]] || { warn "No Pterodactyl Panel found in ${PANEL_DIR}."; return 1; }
+  require_panel_dir || return 1
   panel_detect_php
 
   local db=""
@@ -2298,6 +2545,7 @@ SQL
   local fail_msg="" rc=0
   _panel_install_steps || rc=$?
   unset ADMIN_PASS
+  rm -f "$PANEL_INSTALL_PID"
 
   if ((rc == 0)); then
     rm -f "$marker"
@@ -2449,10 +2697,11 @@ env_value() {
 
 pterodactyl_uninstall() {
   need_root || return 1
-  local dir="$PANEL_DIR" bak db="" user="" answer u f
+  require_panel_dir || return 1
+  local dir="$PANEL_DIR" bak db="" user="" answer u
   [[ -f "${dir}/artisan" ]] || { warn "No Pterodactyl panel found in ${dir}."; return 0; }
 
-  warn "This removes the panel files, queue worker, cron job and Nginx site."
+  warn "This removes the panel files (${dir}), queue worker, cron job and Nginx site."
   read -r -p "Type DELETE to continue: " answer
   [[ "$answer" == "DELETE" ]] || { info "Cancelled."; return 0; }
 
@@ -2462,7 +2711,7 @@ pterodactyl_uninstall() {
     db="$(env_value DB_DATABASE "${dir}/.env")"
     user="$(env_value DB_USERNAME "${dir}/.env")"
   fi
-  spin "Backing up panel files" tar -czf "${bak}/panel.tar.gz" -C /var/www pterodactyl ||
+  spin "Backing up panel files" tar -czf "${bak}/panel.tar.gz" -C "$(dirname "$dir")" "$(basename "$dir")" ||
     { error "Backup failed. Nothing was removed."; return 1; }
 
   have mysqldump && svc_up mariadb >>"$LOG_FILE" 2>&1
@@ -2525,9 +2774,32 @@ blueprint_ensure_files() {
   [[ -f "${bp_priv}/debug/logs.txt" ]] || : > "${bp_priv}/debug/logs.txt"
 }
 
+blueprint_bin() {
+  local b
+  for b in "$(command -v blueprint 2>/dev/null || true)" /usr/local/bin/blueprint /usr/bin/blueprint; do
+    [[ -n "$b" && -x "$b" ]] && { echo "$b"; return 0; }
+  done
+  return 1
+}
+
+blueprint_is_installed() {
+  [[ -n "$(blueprint_bin)" ]] || [[ -f "${PANEL_DIR}/.blueprintrc" && -d "${PANEL_DIR}/.blueprint" ]]
+}
+
+_blueprint_yarn() {
+  cd "$PANEL_DIR" && npm i -g yarn && yarn install
+}
+
+_blueprint_download() {
+  cd "$PANEL_DIR" &&
+    curl -fL --retry 3 --connect-timeout 20 -o release.zip \
+      'https://github.com/BlueprintFramework/framework/releases/latest/download/release.zip' &&
+    unzip -o release.zip && rm -f release.zip
+}
+
 blueprint_fix_500() {
   need_root || return 1
-  [[ -f "${PANEL_DIR}/artisan" ]] || { warn "Pterodactyl panel not found in ${PANEL_DIR}."; return 1; }
+  require_panel_dir || return 1
   panel_detect_php
 
   # Clear Laravel maintenance mode (503 Service Unavailable)
@@ -2537,37 +2809,32 @@ blueprint_fix_500() {
     blueprint_ensure_files
   fi
 
-  spin "Fixing panel ownership & permissions" bash -c "
-    chown -R www-data:www-data '${PANEL_DIR}' &&
-    find '${PANEL_DIR}/storage' '${PANEL_DIR}/bootstrap/cache' -type d -exec chmod 775 {} + &&
-    find '${PANEL_DIR}/storage' '${PANEL_DIR}/bootstrap/cache' -type f -exec chmod 664 {} + &&
-    chmod -R 755 '${PANEL_DIR}/storage' '${PANEL_DIR}/bootstrap/cache'
-  " || { error "Failed to fix permissions."; return 1; }
+  spin "Fixing panel ownership & permissions" _panel_fix_perms || { error "Failed to fix permissions."; return 1; }
   [[ -f "${PANEL_DIR}/blueprint.sh" ]] && chmod +x "${PANEL_DIR}/blueprint.sh"
 
-  spin "Clearing Laravel caches & exiting maintenance mode" bash -c "
-    cd '${PANEL_DIR}' &&
-    php${PHP_VER} artisan up || true &&
-    php${PHP_VER} artisan view:clear &&
-    php${PHP_VER} artisan config:clear &&
-    php${PHP_VER} artisan cache:clear &&
-    php${PHP_VER} artisan route:clear &&
-    php${PHP_VER} artisan optimize:clear
-  " || warn "Some cache clear commands returned warnings."
+  spin "Clearing Laravel caches & exiting maintenance mode" _panel_clear_caches ||
+    warn "Some cache clear commands returned warnings."
 
-  panel_restart || warn "Could not restart all panel services."
+  panel_restart || { error "Failed to restart panel services."; return 1; }
   success "Panel 500/503 fix applied (maintenance mode cleared, PHP-FPM/Nginx/pteroq restarted)."
 }
 
 blueprint_install_framework() {
   need_root || return 1
   need_apt || return 1
-  [[ -f "${PANEL_DIR}/artisan" ]] || { error "Pterodactyl panel not found in ${PANEL_DIR}. Install the panel first."; return 1; }
+  require_panel_dir || return 1
   panel_detect_php
+
+  local pver
+  pver="$(panel_installed_version)"
+  if [[ "$pver" == 2.* || "$pver" == v2.* ]]; then
+    warn "Detected Pterodactyl Panel ${pver}. Blueprint officially targets Panel v1.x."
+    ask_yes_no "Continue anyway?" || return 0
+  fi
 
   local bak="${BACKUP_DIR}/panel-pre-blueprint-$(date +%Y%m%d-%H%M%S).tar.gz"
   mkdir -p "$BACKUP_DIR"
-  spin "Backing up panel files" tar --exclude=node_modules -czf "$bak" -C "$PANEL_DIR" . ||
+  spin "Backing up panel files" tar --exclude=node_modules -czf "$bak" -C "$(dirname "$PANEL_DIR")" "$(basename "$PANEL_DIR")" ||
     { error "Backup failed."; return 1; }
   chmod 600 "$bak"
   info "Backup saved: ${bak}"
@@ -2594,13 +2861,8 @@ blueprint_install_framework() {
   fi
 
   cd "$PANEL_DIR" || return 1
-  spin "Installing Yarn & panel Node dependencies" bash -c "npm i -g yarn && cd '${PANEL_DIR}' && yarn install" || return 1
-
-  spin "Downloading Blueprint Framework" bash -c "
-    cd '${PANEL_DIR}' &&
-    curl -fL --retry 3 --connect-timeout 20 -o release.zip 'https://github.com/BlueprintFramework/framework/releases/latest/download/release.zip' &&
-    unzip -o release.zip && rm -f release.zip
-  " || { error "Failed to download Blueprint release."; return 1; }
+  spin "Installing Yarn & panel Node dependencies" _blueprint_yarn || return 1
+  spin "Downloading Blueprint Framework" _blueprint_download || { error "Failed to download Blueprint release."; return 1; }
 
   export PTERODACTYL_DIRECTORY="$PANEL_DIR"
 
@@ -2615,25 +2877,33 @@ RC
   blueprint_ensure_files
   chmod +x "${PANEL_DIR}/blueprint.sh"
   info "Running Blueprint installer (PTERODACTYL_DIRECTORY=${PTERODACTYL_DIRECTORY})..."
-  (cd "$PANEL_DIR" && PTERODACTYL_DIRECTORY="$PANEL_DIR" bash blueprint.sh) || warn "Blueprint installer exited with warnings; applying post-install fix..."
+  local bp_rc=0
+  (cd "$PANEL_DIR" && PTERODACTYL_DIRECTORY="$PANEL_DIR" bash blueprint.sh) || bp_rc=$?
 
-  blueprint_fix_500
-  success "Blueprint Framework installed."
+  blueprint_fix_500 || true
+  if ((bp_rc == 0)) && blueprint_is_installed; then
+    success "Blueprint Framework installed."
+    return 0
+  else
+    error "Blueprint installer did not complete cleanly (exit ${bp_rc}). Backup: ${bak}"
+    return 1
+  fi
 }
 
 blueprint_uninstall_framework() {
   need_root || return 1
-  [[ -f "${PANEL_DIR}/artisan" ]] || { error "Pterodactyl panel not found in ${PANEL_DIR}."; return 1; }
-  if ! have blueprint && [[ ! -d "${PANEL_DIR}/.blueprint" && ! -f "${PANEL_DIR}/.blueprintrc" ]]; then
-    warn "Blueprint does not appear to be installed."
+  require_panel_dir || return 1
+  if ! blueprint_is_installed; then
+    warn "Blueprint does not appear to be installed in ${PANEL_DIR}."
     return 0
   fi
 
   warn "This removes Blueprint Framework and all Blueprint extensions/themes from ${PANEL_DIR}."
   ask_yes_no "Uninstall Blueprint Framework?" || { info "Cancelled."; return 0; }
 
-  # Remove installed extensions cleanly if blueprint CLI is working
-  if have blueprint && [[ -d "${PANEL_DIR}/.blueprint/extensions" ]]; then
+  local bp_cmd
+  bp_cmd="$(blueprint_bin || true)"
+  if [[ -n "$bp_cmd" && -d "${PANEL_DIR}/.blueprint/extensions" ]]; then
     shopt -s nullglob
     local dirs=("${PANEL_DIR}/.blueprint/extensions"/*/)
     shopt -u nullglob
@@ -2641,7 +2911,7 @@ blueprint_uninstall_framework() {
     for d in "${dirs[@]}"; do
       n="$(basename "$d")"
       [[ "$n" == "blueprint" ]] && continue
-      (cd "$PANEL_DIR" && blueprint -remove "$n") >>"$LOG_FILE" 2>&1 || true
+      (cd "$PANEL_DIR" && PTERODACTYL_DIRECTORY="$PANEL_DIR" "$bp_cmd" -remove "$n") >>"$LOG_FILE" 2>&1 || true
     done
   fi
 
@@ -2659,11 +2929,9 @@ blueprint_uninstall_framework() {
          "${PANEL_DIR}/.blueprintrc" \
          "${PANEL_DIR}/blueprint.sh" \
          /usr/local/bin/blueprint
-  local bp_bin
-  bp_bin="$(command -v blueprint 2>/dev/null || true)"
-  [[ -n "$bp_bin" ]] && rm -f "$bp_bin"
+  [[ -n "$bp_cmd" ]] && rm -f "$bp_cmd"
 
-  blueprint_fix_500
+  blueprint_fix_500 || return 1
   success "Blueprint Framework uninstalled."
 }
 
@@ -2692,6 +2960,7 @@ blueprint_menu() {
 nginx_ssl_setup() {
   need_root || return 1
   need_apt || return 1
+  detect_panel_dir >/dev/null 2>&1 || true
 
   echo "Choose SSL type:"
   item 1 "Free Let's Encrypt SSL (Certbot - requires public domain pointing here)"
@@ -2945,6 +3214,7 @@ applications_menu() {
 
 pterodactyl_menu() {
   while true; do
+    detect_panel_dir >/dev/null 2>&1 || true
     banner
     local pver="" pstatus=""
     if [[ -f "${PANEL_DIR}/artisan" ]]; then
@@ -2956,33 +3226,35 @@ pterodactyl_menu() {
     ist="$(panel_install_status_badge)"
     [[ -n "$ist" ]] && printf '  %s\n' "$ist"
     section "PANEL"
-    item 1 "Install / Fix"
-    item 2 "Restart Panel"
-    item 3 "Add Admin User"
-    item 4 "Remove Admin User"
-    item 5 "Blueprint            $(badge_cmd blueprint)"
-    item 6 "Uninstall"
+    item 1 "Install / Repair"
+    item 2 "Update / Upgrade Panel"
+    item 3 "Restart Panel"
+    item 4 "Add Admin User"
+    item 5 "Remove Admin User"
+    item 6 "Blueprint            $(badge_cmd blueprint)"
+    item 7 "Uninstall"
     if [[ -f "$PANEL_INSTALL_LOG" ]]; then
-      item 9 "View Install Progress / Log"
+      item 10 "View Install Progress / Log"
     fi
     section "WINGS"
-    item 7 "Wings Manager        $(badge_cmd wings) $(badge_service wings.service)"
+    item 8 "Wings Manager        $(badge_cmd wings) $(badge_service wings.service)"
     section "SSL"
-    item 8 "Nginx + SSL          $(badge_cmd nginx)"
+    item 9 "Nginx + SSL          $(badge_cmd nginx)"
     echo
     item 0 "Back"
     line
     read -r -p "Select: " c || return 0
     case "$c" in
       1) run_action pterodactyl_install; pause ;;
-      2) run_action panel_restart; pause ;;
-      3) run_action panel_admin_add; pause ;;
-      4) run_action panel_admin_remove; pause ;;
-      5) blueprint_menu ;;
-      6) run_action pterodactyl_uninstall; pause ;;
-      7) wings_menu ;;
-      8) run_action nginx_ssl_setup; pause ;;
-      9) [[ -f "$PANEL_INSTALL_LOG" ]] && { run_action panel_follow_install; pause; } || { warn "Invalid selection."; pause; } ;;
+      2) run_action panel_update; pause ;;
+      3) run_action panel_restart; pause ;;
+      4) run_action panel_admin_add; pause ;;
+      5) run_action panel_admin_remove; pause ;;
+      6) blueprint_menu ;;
+      7) run_action pterodactyl_uninstall; pause ;;
+      8) wings_menu ;;
+      9) run_action nginx_ssl_setup; pause ;;
+      10) [[ -f "$PANEL_INSTALL_LOG" ]] && { run_action panel_follow_install; pause; } || { warn "Invalid selection."; pause; } ;;
       0) return 0 ;;
       *) warn "Invalid selection."; pause ;;
     esac
@@ -3519,13 +3791,15 @@ proxmox_fix_repos() {
   success "Proxmox pve-no-subscription repository configured."
 }
 
+_proxmox_systemd_start() {
+  systemctl enable --now pvestatd pvedaemon pveproxy &&
+  systemctl restart pvestatd pvedaemon pveproxy
+}
+
 proxmox_start_services() {
   need_root || return 1
   if has_systemd; then
-    spin "Enabling & starting Proxmox services" bash -c "
-      systemctl enable --now pvestatd pvedaemon pveproxy &&
-      systemctl restart pvestatd pvedaemon pveproxy
-    " || { error "Proxmox services failed to start."; return 1; }
+    spin "Enabling & starting Proxmox services" _proxmox_systemd_start || { error "Proxmox services failed to start."; return 1; }
   else
     svc_up pvestatd pvedaemon pveproxy || { error "Proxmox services failed to start."; return 1; }
   fi
@@ -3739,6 +4013,7 @@ ${APP_NAME} v${APP_VERSION} - Made by ${AUTHOR}
 Usage:
   sudo bash $0                      Launch interactive toolkit menu
   sudo bash $0 --panel              Install / Fix Pterodactyl Panel (v1 or v2)
+  sudo bash $0 --panel-update       Update / Upgrade Pterodactyl Panel (with backup & rollback)
   sudo bash $0 --panel-restart      Restart Pterodactyl Panel services
   sudo bash $0 --panel-fix          Fix Blueprint / Panel 500 error (permissions & cache)
   sudo bash $0 --blueprint          Install Blueprint Framework
@@ -3790,6 +4065,7 @@ main() {
     --proxmox-vmbr1) proxmox_setup_vmbr1; exit $? ;;
     --proxmox-dhcp)  proxmox_dhcp_fix; exit $? ;;
     --panel)         ensure_dependencies_once && pterodactyl_install; exit $? ;;
+    --panel-update)  ensure_dependencies_once && panel_update; exit $? ;;
     --panel-restart) panel_restart; exit $? ;;
     --panel-fix)     blueprint_fix_500; exit $? ;;
     --kvm)           ensure_dependencies_once && kvm_create_vm; exit $? ;;
