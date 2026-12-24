@@ -1856,13 +1856,16 @@ panel_repair() {
 }
 
 panel_nginx() {
+  rm -f /etc/nginx/sites-enabled/default
   cat > /etc/nginx/sites-available/pterodactyl.conf <<CONF
 server {
     listen 80;
     server_name $1;
     root ${PANEL_DIR}/public;
     index index.php;
+    charset utf-8;
     client_max_body_size 100m;
+    sendfile off;
 
     location / {
         try_files \$uri \$uri/ /index.php?\$query_string;
@@ -1884,7 +1887,144 @@ server {
 }
 CONF
   ln -sf /etc/nginx/sites-available/pterodactyl.conf /etc/nginx/sites-enabled/pterodactyl.conf
-  nginx -t && svc_up nginx
+  nginx -t && svc_up "php${PHP_VER}-fpm" nginx
+}
+
+ssl_self_signed_cert() {
+  local cn="${1:-Generic SSL Certificate}"
+  mkdir -p /etc/certs
+  openssl req -new -newkey rsa:4096 -days 3650 -nodes -x509 \
+    -subj "/C=NA/ST=NA/L=NA/O=NA/CN=${cn}" \
+    -keyout /etc/certs/privkey.pem \
+    -out /etc/certs/fullchain.pem || return 1
+  chmod 600 /etc/certs/privkey.pem
+  chmod 644 /etc/certs/fullchain.pem
+}
+
+panel_nginx_ssl() {
+  local domain="$1"
+  rm -f /etc/nginx/sites-enabled/default
+  cat > /etc/nginx/sites-available/pterodactyl.conf <<CONF
+server {
+    listen 80;
+    server_name ${domain};
+    return 301 https://\$server_name\$request_uri;
+}
+
+server {
+    listen 443 ssl http2;
+    server_name ${domain};
+    root ${PANEL_DIR}/public;
+    index index.php;
+    charset utf-8;
+    client_max_body_size 100m;
+    sendfile off;
+
+    ssl_certificate /etc/certs/fullchain.pem;
+    ssl_certificate_key /etc/certs/privkey.pem;
+    ssl_session_cache shared:SSL:10m;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_ciphers HIGH:!aNULL:!MD5;
+    ssl_prefer_server_ciphers on;
+
+    location / {
+        try_files \$uri \$uri/ /index.php?\$query_string;
+    }
+
+    location ~ \.php\$ {
+        fastcgi_split_path_info ^(.+\.php)(/.+)\$;
+        fastcgi_pass unix:/run/php/php${PHP_VER}-fpm.sock;
+        fastcgi_index index.php;
+        include fastcgi_params;
+        fastcgi_param PHP_VALUE "upload_max_filesize = 100M \n post_max_size=100M";
+        fastcgi_param SCRIPT_FILENAME \$document_root\$fastcgi_script_name;
+        fastcgi_param HTTP_PROXY "";
+    }
+
+    location ~ /\.ht {
+        deny all;
+    }
+}
+CONF
+  ln -sf /etc/nginx/sites-available/pterodactyl.conf /etc/nginx/sites-enabled/pterodactyl.conf
+  nginx -t && svc_up "php${PHP_VER}-fpm" nginx
+}
+
+panel_detect_php() {
+  PHP_VER="$(php -r 'echo PHP_MAJOR_VERSION.".".PHP_MINOR_VERSION;' 2>/dev/null)"
+  [[ "$PHP_VER" =~ ^8\.[2345]$ ]] || PHP_VER="8.3"
+}
+
+panel_restart() {
+  need_root || return 1
+  [[ -f "${PANEL_DIR}/artisan" ]] || { warn "No Pterodactyl Panel found in ${PANEL_DIR}."; return 1; }
+  panel_detect_php
+  spin "Restarting database and Redis" svc_up mariadb redis-server || return 1
+  spin "Restarting PHP-FPM and Nginx" svc_up "php${PHP_VER}-fpm" nginx || return 1
+  if has_systemd; then
+    spin "Restarting queue worker (pteroq)" bash -c 'systemctl enable pteroq >/dev/null 2>&1 || true; systemctl restart pteroq' || return 1
+  else
+    spin "Restarting queue worker (pteroq)" daemon_start_bg pteroq || {
+      panel_services || return 1
+    }
+  fi
+  success "Pterodactyl Panel restarted."
+}
+
+panel_admin_add() {
+  need_root || return 1
+  [[ -f "${PANEL_DIR}/artisan" ]] || { warn "No Pterodactyl Panel found in ${PANEL_DIR}."; return 1; }
+  panel_detect_php
+
+  local email="" username="" first="Admin" last="User" pass=""
+  ask_value email "Admin email" valid_email || return 0
+  ask_value username "Admin username [admin]" valid_name "admin" || return 0
+  ask_value first "First name [Admin]" valid_name "Admin" || return 0
+  ask_value last "Last name [User]" valid_name "User" || return 0
+  while true; do
+    pass="$(read_secret 'Admin password (min 8 chars): ')"
+    [[ "${#pass}" -ge 8 ]] && break
+    warn "Password must be at least 8 characters."
+  done
+
+  if (cd "$PANEL_DIR" && panel_art p:user:make \
+       --email="$email" --username="$username" \
+       --name-first="$first" --name-last="$last" \
+       --password="$pass" --admin=1 --no-interaction); then
+    unset pass
+    success "Admin user '${username}' (${email}) created."
+  else
+    unset pass
+    error "Failed to create admin user."
+    return 1
+  fi
+}
+
+panel_admin_remove() {
+  need_root || return 1
+  [[ -f "${PANEL_DIR}/artisan" ]] || { warn "No Pterodactyl Panel found in ${PANEL_DIR}."; return 1; }
+  panel_detect_php
+
+  local db=""
+  [[ -f "${PANEL_DIR}/.env" ]] && db="$(env_value DB_DATABASE "${PANEL_DIR}/.env")"
+  if valid_name "$db" && have mysql; then
+    echo "${BOLD}Existing Panel Users:${RESET}"
+    mysql -t -e "SELECT id, username, email, IF(root_admin=1,'admin','user') AS role FROM \`${db}\`.users ORDER BY id;" 2>/dev/null || true
+    echo
+  fi
+
+  local target=""
+  flush_input
+  read -r -p "Enter email, username, or ID to remove (q to cancel): " target || return 0
+  [[ -z "$target" || "$target" == q ]] && { info "Cancelled."; return 0; }
+  ask_yes_no "Proceed to delete user '${target}'?" || return 0
+
+  if (cd "$PANEL_DIR" && panel_art p:user:delete --user="$target"); then
+    success "User removal completed."
+  else
+    error "Could not remove user '${target}'. Users with active servers cannot be deleted."
+    return 1
+  fi
 }
 
 panel_install_is_running() {
@@ -2013,10 +2153,14 @@ SQL
     "$step_fn" "Starting services" panel_services &&
     "$step_fn" "Configuring web server" panel_nginx "$P_DOMAIN" || { fail_msg="services/nginx"; return 1; }
 
-    if ((P_SSL)); then
+    if ((P_SSL == 1)); then
       "$step_fn" "Getting SSL certificate" certbot --nginx -d "$P_DOMAIN" -m "$P_EMAIL" \
         --agree-tos --redirect --non-interactive ||
         warn "SSL failed. Fix DNS, then use 'Nginx + Free SSL' in the menu."
+    elif ((P_SSL == 2)); then
+      "$step_fn" "Generating self-signed SSL" ssl_self_signed_cert "$P_DOMAIN" &&
+      "$step_fn" "Enabling HTTPS in Nginx" panel_nginx_ssl "$P_DOMAIN" ||
+        warn "Self-signed SSL setup failed; panel remains on HTTP."
     fi
     return 0
   }
@@ -2101,8 +2245,17 @@ pterodactyl_install() {
   ask_value tz "Timezone [Asia/Kolkata]" valid_timezone "Asia/Kolkata" || return 0
   if ask_yes_no "Will this domain go through Cloudflare Tunnel?"; then
     tunnel=1; scheme="https"
-  elif ask_yes_no "Add free SSL (domain must point here; accepts Let's Encrypt terms)?"; then
-    ssl=1; scheme="https"
+  else
+    echo "SSL mode:"
+    item 1 "Free Let's Encrypt SSL (domain must point to this server)"
+    item 2 "Self-Signed SSL (10-year /etc/certs - works with IP/LXC/Cloudflare Full)"
+    item 3 "HTTP only (no SSL)"
+    read -r -p "Choice [3]: " ssl_mode
+    case "${ssl_mode:-3}" in
+      1) ssl=1; scheme="https" ;;
+      2) ssl=2; scheme="https" ;;
+      *) ssl=0; scheme="http" ;;
+    esac
   fi
 
   local free_kb
@@ -2211,11 +2364,292 @@ pterodactyl_uninstall() {
   info "Nginx, PHP, MariaDB and Wings are still installed."
 }
 
+# ------------------------- Blueprint / Themes / 500 Fix --------------------
+
+blueprint_fix_500() {
+  need_root || return 1
+  [[ -f "${PANEL_DIR}/artisan" ]] || { warn "Pterodactyl panel not found in ${PANEL_DIR}."; return 1; }
+  panel_detect_php
+
+  spin "Fixing panel ownership & permissions" bash -c "
+    chown -R www-data:www-data '${PANEL_DIR}' &&
+    find '${PANEL_DIR}/storage' '${PANEL_DIR}/bootstrap/cache' -type d -exec chmod 775 {} + &&
+    find '${PANEL_DIR}/storage' '${PANEL_DIR}/bootstrap/cache' -type f -exec chmod 664 {} + &&
+    chmod -R 755 '${PANEL_DIR}/storage' '${PANEL_DIR}/bootstrap/cache'
+  " || { error "Failed to fix permissions."; return 1; }
+  [[ -f "${PANEL_DIR}/blueprint.sh" ]] && chmod +x "${PANEL_DIR}/blueprint.sh"
+
+  spin "Clearing Laravel caches" bash -c "
+    cd '${PANEL_DIR}' &&
+    php${PHP_VER} artisan view:clear &&
+    php${PHP_VER} artisan config:clear &&
+    php${PHP_VER} artisan cache:clear &&
+    php${PHP_VER} artisan route:clear &&
+    php${PHP_VER} artisan optimize:clear
+  " || warn "Some cache clear commands returned warnings."
+
+  panel_restart || warn "Could not restart all panel services."
+  success "Permissions & caches fixed (500 error resolved)."
+}
+
+blueprint_install_framework() {
+  need_root || return 1
+  need_apt || return 1
+  [[ -f "${PANEL_DIR}/artisan" ]] || { error "Pterodactyl panel not found in ${PANEL_DIR}. Install the panel first."; return 1; }
+  panel_detect_php
+
+  local bak="${BACKUP_DIR}/panel-pre-blueprint-$(date +%Y%m%d-%H%M%S).tar.gz"
+  mkdir -p "$BACKUP_DIR"
+  spin "Backing up panel files" tar --exclude=node_modules -czf "$bak" -C "$PANEL_DIR" . ||
+    { error "Backup failed."; return 1; }
+  chmod 600 "$bak"
+  info "Backup saved: ${bak}"
+
+  spin "Installing Blueprint prerequisites" apt_install ca-certificates curl git gnupg unzip wget zip || return 1
+
+  local node_major=""
+  have node && node_major="$(node -v 2>/dev/null | sed -E 's/^v([0-9]+).*/\1/')"
+  if [[ -z "$node_major" ]] || ((node_major < 20)); then
+    info "Installing Node.js 22..."
+    install -d -m 0755 /etc/apt/keyrings
+    local tmp_gpg
+    tmp_gpg="$(mktemp)"
+    if ! curl -fsSL --retry 3 --connect-timeout 20 https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key -o "$tmp_gpg"; then
+      rm -f "$tmp_gpg"
+      error "Failed to fetch NodeSource GPG key."
+      return 1
+    fi
+    gpg --dearmor --yes -o /etc/apt/keyrings/nodesource.gpg < "$tmp_gpg" || { rm -f "$tmp_gpg"; return 1; }
+    rm -f "$tmp_gpg"
+    echo "deb [arch=${ARCH} signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_22.x nodistro main" \
+      > /etc/apt/sources.list.d/nodesource.list
+    spin "Updating APT & installing Node.js 22" bash -c "apt_update && apt_install nodejs" ||
+      { apt_update && apt_install nodejs; } || return 1
+  fi
+
+  cd "$PANEL_DIR" || return 1
+  spin "Installing Yarn & panel Node dependencies" bash -c "npm i -g yarn && cd '${PANEL_DIR}' && yarn install" || return 1
+
+  spin "Downloading Blueprint Framework" bash -c "
+    cd '${PANEL_DIR}' &&
+    curl -fL --retry 3 --connect-timeout 20 -o release.zip 'https://github.com/BlueprintFramework/framework/releases/latest/download/release.zip' &&
+    unzip -o release.zip && rm -f release.zip
+  " || { error "Failed to download Blueprint release."; return 1; }
+
+  cat > "${PANEL_DIR}/.blueprintrc" <<'RC'
+WEBUSER="www-data";
+OWNERSHIP="www-data:www-data";
+USERSHELL="/bin/bash";
+RC
+
+  chmod +x "${PANEL_DIR}/blueprint.sh"
+  info "Running Blueprint installer..."
+  (cd "$PANEL_DIR" && bash blueprint.sh) || warn "Blueprint installer exited with warnings; applying post-install fix..."
+
+  blueprint_fix_500
+  success "Blueprint Framework installed."
+}
+
+blueprint_install_extensions() {
+  need_root || return 1
+  need_apt || return 1
+  [[ -f "${PANEL_DIR}/artisan" ]] || { error "Pterodactyl panel not found in ${PANEL_DIR}. Install the panel first."; return 1; }
+
+  local ext_dir="${1:-}" auto_yes="${2:-0}"
+  if [[ -z "$ext_dir" ]]; then
+    flush_input
+    read -r -p "Folder containing .blueprint files [${PWD}]: " ext_dir || return 0
+    ext_dir="${ext_dir:-$PWD}"
+  fi
+  [[ -d "$ext_dir" ]] || { error "Folder not found: ${ext_dir}"; return 1; }
+  ext_dir="$(cd "$ext_dir" && pwd)"
+
+  if ! have blueprint || [[ ! -f "${PANEL_DIR}/.blueprintrc" ]]; then
+    info "Blueprint is not installed yet. Installing Blueprint Framework first..."
+    blueprint_install_framework || return 1
+  else
+    info "Blueprint is already installed."
+  fi
+
+  shopt -s nullglob
+  local files=("${ext_dir}"/*.blueprint)
+  shopt -u nullglob
+
+  if ((${#files[@]} == 0)); then
+    warn "No .blueprint files found in ${ext_dir}."
+    return 0
+  fi
+
+  echo "Found ${#files[@]} .blueprint file(s):"
+  local i
+  for i in "${!files[@]}"; do
+    printf '  %d. %s\n' "$((i + 1))" "$(basename "${files[$i]}")"
+  done
+
+  if ((auto_yes == 0)); then
+    ask_yes_no "Install all ${#files[@]} theme/extension(s) now?" || { info "Cancelled."; return 0; }
+  fi
+
+  cd "$PANEL_DIR" || return 1
+  local f name failed=()
+  for f in "${files[@]}"; do
+    name="$(basename "$f" .blueprint)"
+    info "Installing ${name}..."
+    [[ "$f" -ef "${PANEL_DIR}/${name}.blueprint" ]] || cp "$f" "${PANEL_DIR}/"
+    if ! blueprint -i "$name"; then
+      failed+=("$name")
+    fi
+  done
+
+  blueprint_fix_500
+
+  if ((${#failed[@]} > 0)); then
+    error "These failed to install: ${failed[*]}"
+    return 1
+  fi
+  success "All themes/extensions installed and panel permissions/cache fixed."
+}
+
+blueprint_install_single() {
+  need_root || return 1
+  [[ -f "${PANEL_DIR}/artisan" ]] || { error "Pterodactyl panel not found in ${PANEL_DIR}. Install the panel first."; return 1; }
+
+  if ! have blueprint || [[ ! -f "${PANEL_DIR}/.blueprintrc" ]]; then
+    info "Blueprint is not installed yet. Installing Blueprint Framework first..."
+    blueprint_install_framework || return 1
+  fi
+
+  local src="" tmp_file=""
+  flush_input
+  read -r -p "Path or URL to .blueprint file (q to cancel): " src || return 0
+  [[ -z "$src" || "$src" == q ]] && return 0
+
+  if [[ "$src" =~ ^https?:// ]]; then
+    local fname="${src##*/}"
+    fname="${fname%%\?*}"
+    [[ "$fname" == *.blueprint ]] || fname="extension.blueprint"
+    tmp_file="${PANEL_DIR}/${fname}"
+    spin "Downloading ${fname}" curl -fL --retry 3 --connect-timeout 20 -o "$tmp_file" "$src" ||
+      { rm -f "$tmp_file"; error "Download failed."; return 1; }
+    src="$tmp_file"
+  fi
+
+  [[ -f "$src" ]] || { error "File not found: ${src}"; return 1; }
+  local name
+  name="$(basename "$src" .blueprint)"
+  [[ "$src" -ef "${PANEL_DIR}/${name}.blueprint" ]] || cp "$src" "${PANEL_DIR}/"
+
+  cd "$PANEL_DIR" || return 1
+  if blueprint -i "$name"; then
+    blueprint_fix_500
+    success "Installed '${name}'."
+  else
+    blueprint_fix_500 || true
+    error "Failed to install '${name}'."
+    return 1
+  fi
+}
+
+blueprint_menu() {
+  while true; do
+    banner
+    echo "${BOLD}PTERODACTYL THEMES & BLUEPRINT${RESET}  $(badge_cmd blueprint)"
+    item 1 "Install Blueprint + All .blueprint Themes/Extensions (folder)"
+    item 2 "Install Blueprint Framework only"
+    item 3 "Install Single .blueprint Theme / Extension (path or URL)"
+    item 4 "Fix 500 Error (Repair Permissions, Cache & Restart)"
+    item 0 "Back"
+    line
+    read -r -p "Select: " c || return 0
+    case "$c" in
+      1) run_action blueprint_install_extensions; pause ;;
+      2) run_action blueprint_install_framework; pause ;;
+      3) run_action blueprint_install_single; pause ;;
+      4) run_action blueprint_fix_500; pause ;;
+      0) return 0 ;;
+      *) warn "Invalid selection."; pause ;;
+    esac
+  done
+}
+
 # ------------------------------- Nginx + SSL --------------------------------
 
 nginx_ssl_setup() {
   need_root || return 1
   need_apt || return 1
+
+  echo "Choose SSL type:"
+  item 1 "Free Let's Encrypt SSL (Certbot - requires public domain pointing here)"
+  item 2 "Self-Signed SSL (10-year /etc/certs - works with IP, localhost, LXC, Cloudflare Full)"
+  item 0 "Cancel"
+  read -r -p "Choice [1]: " ssl_choice
+  case "${ssl_choice:-1}" in
+    1|2) ;;
+    0) return 0 ;;
+    *) warn "Invalid selection."; return 1 ;;
+  esac
+
+  local target=""
+  flush_input
+  if [[ "${ssl_choice:-1}" == "2" ]]; then
+    read -r -p "Domain or IP [$(get_ip_summary)]: " target || return 0
+    target="${target:-$(get_ip_summary)}"
+    [[ -n "$target" ]] || { error "Domain or IP cannot be empty."; return 1; }
+
+    spin "Updating package lists" apt_update || return 1
+    spin "Installing Nginx & OpenSSL" apt_install nginx openssl || return 1
+    spin "Generating 10-year SSL certificate (/etc/certs)" ssl_self_signed_cert "$target" ||
+      { error "Failed to generate SSL certificate."; return 1; }
+
+    if [[ -f "${PANEL_DIR}/artisan" ]] && ask_yes_no "Apply this SSL certificate to Pterodactyl Panel?"; then
+      panel_detect_php
+      panel_nginx_ssl "$target" || { error "Nginx SSL config failed."; return 1; }
+    else
+      local port conf
+      ask_value port "Local app port to proxy over HTTPS (example: 3000)" valid_port || return 0
+      rm -f /etc/nginx/sites-enabled/default
+      conf="/etc/nginx/sites-available/${target}.conf"
+      cat > "$conf" <<EOF
+server {
+    listen 80;
+    server_name ${target};
+    return 301 https://\$host\$request_uri;
+}
+
+server {
+    listen 443 ssl http2;
+    server_name ${target};
+
+    ssl_certificate /etc/certs/fullchain.pem;
+    ssl_certificate_key /etc/certs/privkey.pem;
+    ssl_session_cache shared:SSL:10m;
+    ssl_protocols TLSv1.2 TLSv1.3;
+
+    location / {
+        proxy_pass http://127.0.0.1:${port};
+        proxy_http_version 1.1;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection "upgrade";
+    }
+}
+EOF
+      ln -sf "$conf" "/etc/nginx/sites-enabled/${target}.conf"
+      nginx -t >>"$LOG_FILE" 2>&1 || { error "Nginx config test failed. See ${LOG_FILE}"; return 1; }
+      svc_up nginx || { error "Nginx failed to start."; return 1; }
+    fi
+
+    if have ufw && ufw status 2>/dev/null | grep -q "Status: active"; then
+      ufw allow 80/tcp >/dev/null || true
+      ufw allow 443/tcp >/dev/null || true
+    fi
+    success "https://${target} is ready (self-signed cert in /etc/certs)."
+    return 0
+  fi
+
   local domain email port conf
   ask_value domain "Domain (example: panel.example.com)" valid_domain || return 0
   ask_value email "Email for SSL notices" valid_email || return 0
@@ -2224,16 +2658,20 @@ nginx_ssl_setup() {
 
   spin "Updating package lists" apt_update || return 1
   spin "Installing Nginx and Certbot" apt_install nginx certbot python3-certbot-nginx || return 1
+  rm -f /etc/nginx/sites-enabled/default
 
   if ! grep -RqsE "server_name[[:space:]]+([^;]*[[:space:]])?${domain//./\\.}([[:space:]]|;)" \
-       /etc/nginx/sites-enabled /etc/nginx/conf.d; then
-    ask_value port "Local app port to serve on this domain (example: 3000)" valid_port || return 0
-    conf="/etc/nginx/sites-available/${domain}.conf"
-    [[ -e "$conf" ]] && { error "${conf} already exists. Check it first."; return 1; }
-    cat > "$conf" <<EOF
+       /etc/nginx/sites-enabled /etc/nginx/conf.d 2>/dev/null; then
+    if [[ -f "${PANEL_DIR}/artisan" ]] && ask_yes_no "Configure this domain for Pterodactyl Panel?"; then
+      panel_detect_php
+      panel_nginx "$domain" || { error "Nginx config failed."; return 1; }
+    else
+      ask_value port "Local app port to serve on this domain (example: 3000)" valid_port || return 0
+      conf="/etc/nginx/sites-available/${domain}.conf"
+      [[ -e "$conf" ]] && { error "${conf} already exists. Check it first."; return 1; }
+      cat > "$conf" <<EOF
 server {
     listen 80;
-    $([[ -f /proc/net/if_inet6 ]] && echo "listen [::]:80;")
     server_name ${domain};
 
     location / {
@@ -2248,23 +2686,37 @@ server {
     }
 }
 EOF
-    ln -s "$conf" "/etc/nginx/sites-enabled/${domain}.conf"
-    if ! nginx -t >>"$LOG_FILE" 2>&1; then
-      rm -f "/etc/nginx/sites-enabled/${domain}.conf" "$conf"
-      error "Nginx config test failed. See ${LOG_FILE}"
-      return 1
+      ln -sf "$conf" "/etc/nginx/sites-enabled/${domain}.conf"
+      if ! nginx -t >>"$LOG_FILE" 2>&1; then
+        rm -f "/etc/nginx/sites-enabled/${domain}.conf" "$conf"
+        error "Nginx config test failed. See ${LOG_FILE}"
+        return 1
+      fi
     fi
   fi
 
-  if have ufw && ufw status | grep -q "Status: active"; then
-    ufw allow 80/tcp >/dev/null
-    ufw allow 443/tcp >/dev/null
+  if have ufw && ufw status 2>/dev/null | grep -q "Status: active"; then
+    ufw allow 80/tcp >/dev/null || true
+    ufw allow 443/tcp >/dev/null || true
   fi
   svc_up nginx || { error "Nginx failed to start."; return 1; }
-  spin "Getting free SSL certificate" certbot --nginx -d "$domain" -m "$email" \
-    --agree-tos --redirect --non-interactive ||
-    { error "SSL failed. Check DNS and ports 80/443. Log: ${LOG_FILE}"; return 1; }
-  success "https://${domain} is ready."
+  if spin "Getting free SSL certificate" certbot --nginx -d "$domain" -m "$email" \
+       --agree-tos --redirect --non-interactive; then
+    success "https://${domain} is ready."
+    return 0
+  fi
+
+  warn "Let's Encrypt SSL failed (check DNS & ports 80/443). Log: ${LOG_FILE}"
+  if ask_yes_no "Use Self-Signed SSL (/etc/certs) instead so HTTPS works immediately?"; then
+    ssl_self_signed_cert "$domain" || return 1
+    if [[ -f "${PANEL_DIR}/artisan" ]] && grep -Rqs "pterodactyl" /etc/nginx/sites-enabled/pterodactyl.conf 2>/dev/null; then
+      panel_detect_php
+      panel_nginx_ssl "$domain" || return 1
+    fi
+    success "https://${domain} is ready with self-signed SSL."
+    return 0
+  fi
+  return 1
 }
 
 install_node() {
@@ -2390,24 +2842,731 @@ pterodactyl_menu() {
     [[ -n "$ist" ]] && printf '  %s\n' "$ist"
     section "PANEL"
     item 1 "Install / Fix"
-    item 2 "Uninstall"
+    item 2 "Restart Panel"
+    item 3 "Add Admin User"
+    item 4 "Remove Admin User"
+    item 5 "Themes & Blueprint   $(badge_cmd blueprint)"
+    item 6 "Uninstall"
     if [[ -f "$PANEL_INSTALL_LOG" ]]; then
-      item 5 "View Install Progress / Log"
+      item 9 "View Install Progress / Log"
     fi
     section "WINGS"
-    item 3 "Wings Manager        $(badge_cmd wings) $(badge_service wings.service)"
+    item 7 "Wings Manager        $(badge_cmd wings) $(badge_service wings.service)"
     section "SSL"
-    item 4 "Nginx + Free SSL     $(badge_cmd nginx)"
+    item 8 "Nginx + SSL          $(badge_cmd nginx)"
     echo
     item 0 "Back"
     line
     read -r -p "Select: " c || return 0
     case "$c" in
       1) run_action pterodactyl_install; pause ;;
-      2) run_action pterodactyl_uninstall; pause ;;
-      3) wings_menu ;;
-      4) run_action nginx_ssl_setup; pause ;;
-      5) [[ -f "$PANEL_INSTALL_LOG" ]] && { run_action panel_follow_install; pause; } || { warn "Invalid selection."; pause; } ;;
+      2) run_action panel_restart; pause ;;
+      3) run_action panel_admin_add; pause ;;
+      4) run_action panel_admin_remove; pause ;;
+      5) blueprint_menu ;;
+      6) run_action pterodactyl_uninstall; pause ;;
+      7) wings_menu ;;
+      8) run_action nginx_ssl_setup; pause ;;
+      9) [[ -f "$PANEL_INSTALL_LOG" ]] && { run_action panel_follow_install; pause; } || { warn "Invalid selection."; pause; } ;;
+      0) return 0 ;;
+      *) warn "Invalid selection."; pause ;;
+    esac
+  done
+}
+
+# --------------------------- KVM / Virtual Machines -------------------------
+
+KVM_DIR="${STATE_DIR}/kvm"
+KVM_IMG_DIR="${KVM_DIR}/images"
+KVM_VM_DIR="${KVM_DIR}/vms"
+
+kvm_qemu_bin() {
+  case "$ARCH" in
+    amd64) echo "qemu-system-x86_64" ;;
+    arm64) echo "qemu-system-aarch64" ;;
+  esac
+}
+
+kvm_has_hw() {
+  [[ -r /dev/kvm && -w /dev/kvm ]]
+}
+
+kvm_check_host() {
+  echo "${BOLD}KVM VIRTUALIZATION CHECK${RESET}"
+  line
+  local cpu_virt="no"
+  if grep -qE 'vmx|svm' /proc/cpuinfo 2>/dev/null; then
+    cpu_virt="yes"
+  elif [[ "$ARCH" == arm64 ]]; then
+    cpu_virt="arm64"
+  fi
+  printf '  %-24s %s\n' "Architecture:" "$ARCH"
+  printf '  %-24s %s\n' "CPU Virt (vmx/svm):" "$cpu_virt"
+  if kvm_has_hw; then
+    printf '  %-24s %s\n' "/dev/kvm:" "${GREEN}available (hardware KVM enabled)${RESET}"
+  else
+    printf '  %-24s %s\n' "/dev/kvm:" "${YELLOW}not found (will use QEMU TCG software mode)${RESET}"
+    info "For full speed, enable Nested Virtualization on your host or pass /dev/kvm to LXC."
+  fi
+  printf '  %-24s %s\n' "QEMU Binary:" "$(badge_cmd "$(kvm_qemu_bin)")"
+  printf '  %-24s %s\n' "cloud-localds:" "$(badge_cmd cloud-localds)"
+  line
+}
+
+kvm_install_deps() {
+  need_root || return 1
+  need_apt || return 1
+  local -a pkgs=(qemu-utils cloud-image-utils openssh-client)
+  if [[ "$ARCH" == amd64 ]]; then
+    pkgs+=(qemu-system-x86)
+  else
+    pkgs+=(qemu-system-arm qemu-efi-aarch64)
+  fi
+  spin "Updating package lists" apt_update || return 1
+  spin "Installing KVM / QEMU packages" apt_install "${pkgs[@]}" || return 1
+  have "$(kvm_qemu_bin)" && have qemu-img && have cloud-localds || {
+    error "Required KVM tools missing after installation."
+    return 1
+  }
+  success "KVM/QEMU tools installed."
+}
+
+kvm_port_in_use() {
+  ss -tuln 2>/dev/null | awk '{print $5}' | grep -qE "(^|:)$1$"
+}
+
+kvm_next_ssh_port() {
+  local p=2222
+  while kvm_port_in_use "$p"; do
+    p=$((p + 1))
+  done
+  echo "$p"
+}
+
+kvm_vm_is_running() {
+  local name="$1" pidfile="${KVM_VM_DIR}/${name}/qemu.pid" pid
+  if has_systemd && systemctl is-active --quiet "aditya-vm-${name}.service" 2>/dev/null; then
+    return 0
+  fi
+  pid="$(cat "$pidfile" 2>/dev/null)" || return 1
+  [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null
+}
+
+kvm_vm_status_badge() {
+  if kvm_vm_is_running "$1"; then
+    printf '%s▶ running%s' "$GREEN" "$RESET"
+  else
+    printf '%s■ stopped%s' "$YELLOW" "$RESET"
+  fi
+}
+
+kvm_vm_start() {
+  local name="$1" vm_dir="${KVM_VM_DIR}/${name}"
+  [[ -f "${vm_dir}/run.sh" ]] || { error "VM '${name}' not found."; return 1; }
+  if kvm_vm_is_running "$name"; then
+    info "VM '${name}' is already running."
+    return 0
+  fi
+  if has_systemd; then
+    systemctl enable "aditya-vm-${name}.service" >>"$LOG_FILE" 2>&1 || true
+    systemctl start "aditya-vm-${name}.service" || { error "Failed to start VM '${name}'."; return 1; }
+  else
+    daemon_start_bg "vm-${name}" || { error "Failed to start VM '${name}'."; return 1; }
+  fi
+  success "VM '${name}' started."
+}
+
+kvm_vm_stop() {
+  local name="$1" vm_dir="${KVM_VM_DIR}/${name}" pid i
+  if has_systemd; then
+    systemctl stop "aditya-vm-${name}.service" 2>/dev/null || true
+  else
+    if [[ -S "${vm_dir}/monitor.sock" ]] && have socat; then
+      echo "system_powerdown" | socat - "UNIX-CONNECT:${vm_dir}/monitor.sock" >/dev/null 2>&1 || true
+    fi
+    pid="$(cat "${vm_dir}/qemu.pid" 2>/dev/null)"
+    if [[ "$pid" =~ ^[0-9]+$ ]]; then
+      kill "$pid" 2>/dev/null || true
+      for ((i = 0; i < 15; i++)); do
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 1
+      done
+      kill -9 "$pid" 2>/dev/null || true
+    fi
+    daemon_stop "vm-${name}"
+    rm -f "${vm_dir}/qemu.pid"
+  fi
+  success "VM '${name}' stopped."
+}
+
+kvm_create_vm() {
+  need_root || return 1
+  need_apt || return 1
+
+  if ! have "$(kvm_qemu_bin)" || ! have qemu-img || ! have cloud-localds; then
+    kvm_install_deps || return 1
+  fi
+
+  local accel_mode="kvm"
+  if ! kvm_has_hw; then
+    warn "/dev/kvm is not available on this host."
+    ask_yes_no "Continue using QEMU TCG software virtualization (slower)?" || return 0
+    accel_mode="tcg"
+  fi
+
+  local name os_choice os_name img_url img_file
+  ask_value name "VM name (example: appvm1)" valid_name || return 0
+  if [[ -d "${KVM_VM_DIR}/${name}" ]]; then
+    error "VM '${name}' already exists."
+    return 1
+  fi
+
+  echo "Choose OS image:"
+  item 1 "Ubuntu 24.04 LTS (Noble)"
+  item 2 "Ubuntu 22.04 LTS (Jammy)"
+  item 3 "Debian 12 (Bookworm)"
+  read -r -p "Choice [1]: " os_choice
+  case "${os_choice:-1}" in
+    1)
+      os_name="ubuntu-24.04"
+      img_url="https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-${ARCH}.img"
+      img_file="${KVM_IMG_DIR}/ubuntu-24.04-${ARCH}.qcow2"
+      ;;
+    2)
+      os_name="ubuntu-22.04"
+      img_url="https://cloud-images.ubuntu.com/jammy/current/jammy-server-cloudimg-${ARCH}.img"
+      img_file="${KVM_IMG_DIR}/ubuntu-22.04-${ARCH}.qcow2"
+      ;;
+    3)
+      os_name="debian-12"
+      img_url="https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-genericcloud-${ARCH}.qcow2"
+      img_file="${KVM_IMG_DIR}/debian-12-${ARCH}.qcow2"
+      ;;
+    *) warn "Invalid selection."; return 1 ;;
+  esac
+
+  local cpus ram disk ssh_port extra_ports root_pass ssh_key=""
+  flush_input
+  read -r -p "vCPUs [2]: " cpus; cpus="${cpus:-2}"
+  [[ "$cpus" =~ ^[0-9]+$ ]] && ((cpus >= 1 && cpus <= 64)) || { error "Invalid vCPU count."; return 1; }
+
+  read -r -p "RAM in MB [2048]: " ram; ram="${ram:-2048}"
+  [[ "$ram" =~ ^[0-9]+$ ]] && ((ram >= 512 && ram <= 131072)) || { error "Invalid RAM size."; return 1; }
+
+  read -r -p "Disk size in GB [20]: " disk; disk="${disk:-20}"
+  [[ "$disk" =~ ^[0-9]+$ ]] && ((disk >= 8 && disk <= 2000)) || { error "Invalid disk size."; return 1; }
+
+  local def_ssh
+  def_ssh="$(kvm_next_ssh_port)"
+  ask_value ssh_port "Host SSH port [${def_ssh}]" valid_port "$def_ssh" || return 0
+  if kvm_port_in_use "$ssh_port"; then
+    error "Port ${ssh_port} is already in use on this host."
+    return 1
+  fi
+
+  flush_input
+  read -r -p "Extra TCP ports to forward (e.g. 8080:80,8443:443 or Enter for none): " extra_ports || true
+
+  while true; do
+    root_pass="$(read_secret 'VM root password (min 8 chars): ')"
+    [[ "${#root_pass}" -ge 8 ]] && break
+    warn "Password must be at least 8 characters."
+  done
+  flush_input
+  read -r -p "Optional SSH public key (Enter to skip): " ssh_key || true
+
+  mkdir -p "$KVM_IMG_DIR" "$KVM_VM_DIR"
+  if [[ ! -s "$img_file" ]]; then
+    spin "Downloading ${os_name} cloud image (${ARCH})" curl -fL --retry 3 --connect-timeout 20 -o "$img_file" "$img_url" || {
+      rm -f "$img_file"
+      error "Failed to download cloud image."
+      return 1
+    }
+  fi
+
+  local vm_dir="${KVM_VM_DIR}/${name}"
+  mkdir -p "$vm_dir"
+  spin "Creating VM disk (${disk}G qcow2)" qemu-img create -f qcow2 -b "$img_file" -F qcow2 "${vm_dir}/disk.qcow2" "${disk}G" || {
+    rm -rf "$vm_dir"
+    return 1
+  }
+
+  # Build port forwarding rules and guest firewall ports
+  local hostfwd="hostfwd=tcp::${ssh_port}-:22"
+  local -a ufw_guest_ports=("22/tcp")
+  local -a host_ufw_ports=("${ssh_port}/tcp")
+  if [[ -n "$extra_ports" ]]; then
+    local pair hp gp
+    IFS=',' read -ra _pairs <<< "${extra_ports//[[:space:]]/}"
+    for pair in "${_pairs[@]}"; do
+      [[ -z "$pair" ]] && continue
+      if [[ "$pair" == *:* ]]; then
+        hp="${pair%%:*}"; gp="${pair##*:}"
+      else
+        hp="$pair"; gp="$pair"
+      fi
+      if valid_port "$hp" && valid_port "$gp"; then
+        hostfwd+=",hostfwd=tcp::${hp}-:${gp}"
+        ufw_guest_ports+=("${gp}/tcp")
+        host_ufw_ports+=("${hp}/tcp")
+      else
+        warn "Skipping invalid port mapping: ${pair}"
+      fi
+    done
+  fi
+
+  # Cloud-init configuration: full root access + Docker + UFW + Fail2ban
+  cat > "${vm_dir}/meta-data" <<EOF
+instance-id: ${name}
+local-hostname: ${name}
+EOF
+
+  local pass_hash=""
+  pass_hash="$(openssl passwd -6 "$root_pass")"
+  unset root_pass
+
+  {
+    cat <<EOF
+#cloud-config
+hostname: ${name}
+manage_etc_hosts: true
+disable_root: false
+ssh_pwauth: true
+chpasswd:
+  expire: false
+  users:
+    - name: root
+      password: '${pass_hash}'
+      type: hash
+EOF
+    if [[ -n "$ssh_key" ]]; then
+      cat <<EOF
+ssh_authorized_keys:
+  - ${ssh_key}
+EOF
+    fi
+    cat <<'EOF'
+write_files:
+  - path: /etc/ssh/sshd_config.d/99-root.conf
+    permissions: '0644'
+    content: |
+      PermitRootLogin yes
+      PasswordAuthentication yes
+package_update: true
+packages:
+  - ca-certificates
+  - curl
+  - gnupg
+  - ufw
+  - fail2ban
+runcmd:
+  - systemctl restart ssh || systemctl restart sshd || true
+  - curl -fsSL https://get.docker.com | sh || apt-get install -y docker.io docker-compose-v2
+  - systemctl enable --now docker || true
+  - systemctl enable --now fail2ban || true
+EOF
+    for pair in "${ufw_guest_ports[@]}"; do
+      echo "  - ufw allow ${pair}"
+    done
+    cat <<'EOF'
+  - ufw --force enable || true
+EOF
+  } > "${vm_dir}/user-data"
+
+  spin "Generating cloud-init seed ISO" cloud-localds "${vm_dir}/seed.iso" "${vm_dir}/user-data" "${vm_dir}/meta-data" || {
+    rm -rf "$vm_dir"
+    return 1
+  }
+  chmod 600 "${vm_dir}/user-data"
+
+  local qemu_bin kvm_args="" machine_args=""
+  qemu_bin="$(kvm_qemu_bin)"
+  if [[ "$ARCH" == amd64 ]]; then
+    if [[ "$accel_mode" == kvm ]]; then
+      kvm_args="-enable-kvm -cpu host"
+    else
+      kvm_args="-accel tcg -cpu qemu64"
+    fi
+  else
+    machine_args="-machine virt -bios /usr/share/qemu-efi-aarch64/QEMU_EFI.fd"
+    if [[ "$accel_mode" == kvm ]]; then
+      kvm_args="-enable-kvm -cpu host"
+    else
+      kvm_args="-accel tcg -cpu cortex-a57"
+    fi
+  fi
+
+  cat > "${vm_dir}/vm.conf" <<EOF
+VM_NAME=${name}
+VM_OS=${os_name}
+VM_CPUS=${cpus}
+VM_RAM=${ram}
+VM_DISK=${disk}
+VM_SSH_PORT=${ssh_port}
+VM_ACCEL=${accel_mode}
+EOF
+
+  cat > "${vm_dir}/run.sh" <<EOF
+#!/usr/bin/env bash
+exec ${qemu_bin} ${machine_args} ${kvm_args} \\
+  -name "${name}" \\
+  -m "${ram}" \\
+  -smp "${cpus}" \\
+  -drive file="${vm_dir}/disk.qcow2",if=virtio,format=qcow2 \\
+  -drive file="${vm_dir}/seed.iso",media=cdrom,readonly=on \\
+  -netdev user,id=net0,${hostfwd} \\
+  -device virtio-net-pci,netdev=net0 \\
+  -nographic \\
+  -serial file:"${vm_dir}/console.log" \\
+  -monitor unix:"${vm_dir}/monitor.sock",server,nowait \\
+  -pidfile "${vm_dir}/qemu.pid"
+EOF
+  chmod 700 "${vm_dir}/run.sh"
+
+  if has_systemd; then
+    cat > "${SYSTEMD_DIR}/aditya-vm-${name}.service" <<EOF
+[Unit]
+Description=Gamer_Aditya KVM VM (${name})
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=${vm_dir}/run.sh
+ExecStop=/bin/kill -TERM \$MAINPID
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload
+    systemctl enable "aditya-vm-${name}.service" >>"$LOG_FILE" 2>&1
+    systemctl start "aditya-vm-${name}.service" || {
+      error "VM failed to start. Check ${vm_dir}/console.log"
+      return 1
+    }
+  else
+    local runner
+    runner="$(daemon_runner_path "vm-${name}")"
+    cat > "$runner" <<EOF
+#!/usr/bin/env bash
+exec "${vm_dir}/run.sh"
+EOF
+    chmod 700 "$runner"
+    daemon_setup_ctl "vm-${name}"
+    daemon_start_bg "vm-${name}" || {
+      error "VM failed to start. Check $(daemon_log_path "vm-${name}")"
+      return 1
+    }
+  fi
+
+  if have ufw && ufw status 2>/dev/null | grep -q "Status: active"; then
+    local hp_rule
+    for hp_rule in "${host_ufw_ports[@]}"; do
+      ufw allow "$hp_rule" >/dev/null || true
+    done
+  fi
+
+  success "KVM VM '${name}' created and booting!"
+  info "First boot installs Docker, UFW & Fail2ban (~1-2 min)."
+  info "Connect via SSH: ssh root@$(get_ip_summary) -p ${ssh_port}"
+}
+
+kvm_list_vms() {
+  shopt -s nullglob
+  local vms=("${KVM_VM_DIR}"/*/vm.conf)
+  shopt -u nullglob
+  if ((${#vms[@]} == 0)); then
+    warn "No KVM VMs created yet."
+    return 0
+  fi
+  printf '  %-14s %-12s %-12s %-8s %-10s %s\n' "NAME" "OS" "STATUS" "vCPU" "RAM/DISK" "SSH"
+  line
+  local f VM_NAME VM_OS VM_CPUS VM_RAM VM_DISK VM_SSH_PORT
+  for f in "${vms[@]}"; do
+    VM_NAME=""; VM_OS=""; VM_CPUS=""; VM_RAM=""; VM_DISK=""; VM_SSH_PORT=""
+    # shellcheck disable=SC1090
+    . "$f"
+    printf '  %-14s %-12s %-21s %-8s %-10s ssh root@%s -p %s\n' \
+      "$VM_NAME" "$VM_OS" "$(kvm_vm_status_badge "$VM_NAME")" "$VM_CPUS" "${VM_RAM}M/${VM_DISK}G" "$(get_ip_summary)" "$VM_SSH_PORT"
+  done
+}
+
+kvm_pick_vm() {
+  local _var="$1"
+  shopt -s nullglob
+  local vms=("${KVM_VM_DIR}"/*/vm.conf)
+  shopt -u nullglob
+  if ((${#vms[@]} == 0)); then
+    warn "No KVM VMs found."
+    return 1
+  fi
+  local i=1 f names=()
+  for f in "${vms[@]}"; do
+    local n
+    n="$(basename "$(dirname "$f")")"
+    names+=("$n")
+    printf '  %d) %s (%s)\n' "$i" "$n" "$(kvm_vm_status_badge "$n")"
+    i=$((i + 1))
+  done
+  local ch
+  read -r -p "Select VM number (0 to cancel): " ch || return 1
+  [[ "$ch" =~ ^[0-9]+$ ]] && ((ch >= 1 && ch <= ${#names[@]})) || return 1
+  printf -v "$_var" '%s' "${names[$((ch - 1))]}"
+}
+
+kvm_delete_vm() {
+  local name=""
+  kvm_pick_vm name || return 0
+  warn "This permanently deletes VM '${name}' and its virtual disk."
+  ask_yes_no "Delete VM '${name}'?" || return 0
+  kvm_vm_stop "$name"
+  if has_systemd; then
+    systemctl disable "aditya-vm-${name}.service" >>"$LOG_FILE" 2>&1 || true
+    rm -f "${SYSTEMD_DIR}/aditya-vm-${name}.service"
+    systemctl daemon-reload
+  else
+    daemon_remove_ctl "vm-${name}"
+  fi
+  rm -rf "${KVM_VM_DIR}/${name}"
+  success "VM '${name}' deleted."
+}
+
+kvm_menu() {
+  while true; do
+    banner
+    echo "${BOLD}KVM / VIRTUAL MACHINES${RESET}  $(badge_cmd "$(kvm_qemu_bin)")"
+    item 1 "Create KVM VM (Root + Docker + UFW/Fail2ban)"
+    item 2 "List VMs & SSH Info"
+    item 3 "Start VM"
+    item 4 "Stop VM"
+    item 5 "Restart VM"
+    item 6 "View VM Boot / Console Log"
+    item 7 "Host KVM Readiness Check"
+    item 8 "Delete VM"
+    item 0 "Back"
+    line
+    read -r -p "Select: " c || return 0
+    local vm=""
+    case "$c" in
+      1) run_action kvm_create_vm; pause ;;
+      2) kvm_list_vms; pause ;;
+      3) kvm_pick_vm vm && run_action kvm_vm_start "$vm"; pause ;;
+      4) kvm_pick_vm vm && run_action kvm_vm_stop "$vm"; pause ;;
+      5) kvm_pick_vm vm && { run_action kvm_vm_stop "$vm"; run_action kvm_vm_start "$vm"; }; pause ;;
+      6) kvm_pick_vm vm && tail -n 50 "${KVM_VM_DIR}/${vm}/console.log" 2>/dev/null || warn "No console log yet."; pause ;;
+      7) kvm_check_host; pause ;;
+      8) run_action kvm_delete_vm; pause ;;
+      0) return 0 ;;
+      *) warn "Invalid selection."; pause ;;
+    esac
+  done
+}
+
+# ----------------------------- Proxmox VE (Debian) --------------------------
+
+proxmox_fix_repos() {
+  need_root || return 1
+  need_apt || return 1
+  mkdir -p /root/apt-backup
+  cp -a /etc/apt/sources.list.d /root/apt-backup/ 2>/dev/null || true
+
+  if [[ -f /etc/apt/sources.list.d/pve-enterprise.list ]]; then
+    sed -i 's/^deb/#deb/' /etc/apt/sources.list.d/pve-enterprise.list 2>/dev/null || true
+  fi
+  if [[ -f /etc/apt/sources.list.d/pve-enterprise.sources ]]; then
+    sed -i 's/^Types:/#Types:/; s/^URIs:/#URIs:/; s/^Suites:/#Suites:/; s/^Components:/#Components:/; s/^Signed-By:/#Signed-By:/' \
+      /etc/apt/sources.list.d/pve-enterprise.sources 2>/dev/null || true
+  fi
+
+  grep -rlE 'enterprise\.proxmox\.com|download\.proxmox\.com/debian/pve' /etc/apt/sources.list.d/ 2>/dev/null |
+    xargs -r rm -f
+  sed -i '/enterprise\.proxmox\.com/d;/download\.proxmox\.com\/debian\/pve/d' /etc/apt/sources.list 2>/dev/null || true
+
+  if [[ -f /etc/apt/sources.list.d/cloudflared.list ]]; then
+    sed -i 's|^deb \[signed-by=|deb [arch=amd64 signed-by=|' /etc/apt/sources.list.d/cloudflared.list
+  fi
+
+  local tmp_gpg
+  tmp_gpg="$(mktemp)"
+  if curl -fsSL --retry 3 --connect-timeout 20 https://enterprise.proxmox.com/debian/proxmox-release-bookworm.gpg -o "$tmp_gpg"; then
+    install -m 0644 "$tmp_gpg" /etc/apt/trusted.gpg.d/proxmox-release-bookworm.gpg
+  else
+    warn "Could not download Proxmox GPG key; apt update may warn."
+  fi
+  rm -f "$tmp_gpg"
+
+  echo 'deb [arch=amd64] http://download.proxmox.com/debian/pve bookworm pve-no-subscription' \
+    > /etc/apt/sources.list.d/pve-no-subscription.list
+
+  dpkg --remove-architecture i386 2>/dev/null || true
+  spin "Updating APT repositories" apt_update || return 1
+  success "Proxmox pve-no-subscription repository configured."
+}
+
+proxmox_start_services() {
+  need_root || return 1
+  if has_systemd; then
+    spin "Enabling & starting Proxmox services" bash -c "
+      systemctl enable --now pvestatd pvedaemon pveproxy &&
+      systemctl restart pvestatd pvedaemon pveproxy
+    " || { error "Proxmox services failed to start."; return 1; }
+  else
+    svc_up pvestatd pvedaemon pveproxy || { error "Proxmox services failed to start."; return 1; }
+  fi
+  sleep 5
+  if have pvesm; then
+    pvesm status || true
+  fi
+  success "Proxmox Web UI: https://$(get_ip_summary):8006 (or https://localhost:8006)"
+  info "If connecting via Cloudflare Tunnel or API, enable 'Disable TLS certificate verification'."
+}
+
+proxmox_install() {
+  need_root || return 1
+  need_apt || return 1
+  if [[ "$OS_ID" != debian || "$ARCH" != amd64 ]]; then
+    error "Proxmox VE requires Debian (Bookworm) on amd64 (detected: ${PRETTY_NAME}, ${ARCH})."
+    return 1
+  fi
+  if [[ "$OS_VERSION" != "12" ]]; then
+    warn "Detected Debian ${OS_VERSION}. Bookworm (Debian 12) is recommended for Proxmox VE 8."
+    ask_yes_no "Continue anyway?" || return 0
+  fi
+
+  proxmox_fix_repos || return 1
+
+  # Ensure /etc/hosts resolves hostname to a non-loopback IP (required by pve-cluster)
+  local host_ip host_name
+  host_ip="$(get_ip_summary)"
+  host_name="$(hostname -s 2>/dev/null || hostname)"
+  if [[ -n "$host_ip" && "$host_ip" != "N/A" && -n "$host_name" ]]; then
+    if ! grep -qE "^${host_ip}[[:space:]]+.*\\b${host_name}\\b" /etc/hosts 2>/dev/null; then
+      sed -i "/[[:space:]]${host_name}$/d" /etc/hosts 2>/dev/null || true
+      printf '%s %s\n' "$host_ip" "$host_name" >> /etc/hosts
+    fi
+  fi
+
+  export DEBIAN_FRONTEND=noninteractive
+  if have debconf-set-selections; then
+    echo "postfix postfix/main_mailer_type select Local only" | debconf-set-selections
+    echo "postfix postfix/mailname string ${host_name}" | debconf-set-selections
+  fi
+
+  spin "Installing Proxmox VE & PVE Kernel (this may take a while)" \
+    apt_install proxmox-ve postfix open-iscsi chrony || {
+    error "Proxmox VE installation failed. Check ${LOG_FILE}"
+    return 1
+  }
+
+  if have update-grub; then
+    spin "Updating GRUB bootloader" update-grub || warn "update-grub returned warnings."
+  fi
+
+  proxmox_start_services || warn "Reboot into the new Proxmox kernel, then run option 3 to start services."
+  warn "Reboot recommended so the system boots into the Proxmox VE kernel."
+}
+
+proxmox_setup_vmbr1() {
+  need_root || return 1
+  if [[ -f /etc/network/interfaces ]]; then
+    mkdir -p "$BACKUP_DIR"
+    cp -a /etc/network/interfaces "${BACKUP_DIR}/interfaces.$(date +%Y%m%d-%H%M%S).bak"
+  fi
+
+  local wan_iface
+  wan_iface="$(ip route show default 2>/dev/null | awk '{print $5; exit}')"
+  wan_iface="${wan_iface:-eth0}"
+
+  if grep -qE '^iface[[:space:]]+vmbr1[[:space:]]' /etc/network/interfaces 2>/dev/null; then
+    warn "vmbr1 is already configured in /etc/network/interfaces."
+  else
+    cat >> /etc/network/interfaces <<EOF
+
+auto vmbr1
+iface vmbr1 inet static
+    address 11.0.0.1/24
+    bridge-ports none
+    bridge-stp off
+    bridge-fd 0
+    post-up   echo 1 > /proc/sys/net/ipv4/ip_forward
+    post-up   iptables -t nat -A POSTROUTING -s '11.0.0.0/24' -o ${wan_iface} -j MASQUERADE
+    post-down iptables -t nat -D POSTROUTING -s '11.0.0.0/24' -o ${wan_iface} -j MASQUERADE
+EOF
+    success "Added vmbr1 (11.0.0.1/24, NAT via ${wan_iface}) to /etc/network/interfaces."
+  fi
+
+  mkdir -p /etc/sysctl.d
+  echo "net.ipv4.ip_forward=1" > /etc/sysctl.d/99-proxmox-nat.conf
+  sysctl -p /etc/sysctl.d/99-proxmox-nat.conf >>"$LOG_FILE" 2>&1 || true
+
+  if have ifup; then
+    ifup vmbr1 >>"$LOG_FILE" 2>&1 || warn "Could not bring up vmbr1 live (may need ifupdown2 or reboot)."
+  fi
+}
+
+proxmox_dhcp_fix() {
+  need_root || return 1
+  if [[ -f /etc/systemd/resolved.conf ]]; then
+    cp -a /etc/systemd/resolved.conf /etc/systemd/resolved.conf.backup
+    sed -i '/^#\?DNSStubListener=/d' /etc/systemd/resolved.conf
+    echo 'DNSStubListener=no' >> /etc/systemd/resolved.conf
+    if has_systemd; then
+      systemctl restart systemd-resolved 2>/dev/null || true
+    fi
+    success "Disabled DNSStubListener in /etc/systemd/resolved.conf."
+  else
+    warn "/etc/systemd/resolved.conf not found; skipping resolved tweak."
+  fi
+
+  have dnsmasq || spin "Installing dnsmasq" apt_install dnsmasq || return 1
+
+  if has_systemd; then
+    systemctl enable dnsmasq >>"$LOG_FILE" 2>&1 || true
+    systemctl restart dnsmasq || { error "dnsmasq failed to restart."; return 1; }
+    systemctl status dnsmasq --no-pager || true
+  else
+    svc_up dnsmasq || { error "dnsmasq failed to restart."; return 1; }
+  fi
+  success "DHCP / dnsmasq fix applied."
+}
+
+proxmox_templates_info() {
+  banner
+  echo "${BOLD}PROXMOX VM TEMPLATES${RESET}"
+  line
+  info "Convoy Panel / Proxmox VM Templates Guide:"
+  echo "  https://convoypanel.com/docs/misc/download-vm-templates"
+  echo
+  if have pveam; then
+    if ask_yes_no "Update Proxmox appliance template list (pveam update)?"; then
+      spin "Updating pveam template list" pveam update && pveam available --section system | head -n 25
+    fi
+  else
+    info "Install Proxmox VE first to use 'pveam' template commands."
+  fi
+}
+
+proxmox_menu() {
+  while true; do
+    banner
+    echo "${BOLD}PROXMOX VE MANAGER${RESET}  $(badge_cmd pveversion) $(badge_service pveproxy.service)"
+    item 1 "Install Real Proxmox VE (Debian Bookworm + PVE Kernel)"
+    item 2 "Fix Proxmox APT Repos (pve-no-subscription + cloudflared)"
+    item 3 "Start / Verify Proxmox Services (pvestatd, pvedaemon, pveproxy)"
+    item 4 "Setup vmbr1 NAT Bridge (11.0.0.1/24)"
+    item 5 "Fix DHCP (DNSStubListener=no + dnsmasq)"
+    item 6 "VM Templates Guide & pveam List"
+    item 0 "Back"
+    line
+    read -r -p "Select: " c || return 0
+    case "$c" in
+      1) run_action proxmox_install; pause ;;
+      2) run_action proxmox_fix_repos; pause ;;
+      3) run_action proxmox_start_services; pause ;;
+      4) run_action proxmox_setup_vmbr1; pause ;;
+      5) run_action proxmox_dhcp_fix; pause ;;
+      6) run_action proxmox_templates_info; pause ;;
       0) return 0 ;;
       *) warn "Invalid selection."; pause ;;
     esac
@@ -2423,7 +3582,7 @@ main_menu() {
     item 3 "Applications         Node.js, Python, Java"
     item 4 "Docker & Compose     $(badge_cmd docker)"
     item 5 "Network & DNS"
-    item 6 "Utilities            Fastfetch, btop, Git, Vim"
+    item 6 "Proxmox VE           Debian PVE, vmbr1, DHCP $(badge_cmd pveversion)"
     item 7 "Security             UFW, Fail2ban, SSH"
     section "SERVER"
     item 8 "VPS Diagnostics"
@@ -2431,7 +3590,7 @@ main_menu() {
     item 10 "Backup & Restore"
     item 11 "Service Manager"
     item 12 "System Cleanup"
-    item 13 "Refresh Requirements"
+    item 13 "KVM Virtual Machines $(badge_cmd "$(kvm_qemu_bin)")"
     echo
     item 0 "Exit"
     line
@@ -2442,14 +3601,14 @@ main_menu() {
       3)  applications_menu ;;
       4)  confirm_install "Docker and Docker Compose" install_docker; pause ;;
       5)  network_menu ;;
-      6)  utilities_menu ;;
+      6)  proxmox_menu ;;
       7)  security_menu ;;
       8)  run_action vps_diagnostics; pause ;;
       9)  run_action installed_overview; pause ;;
       10) backup_menu ;;
       11) service_menu ;;
       12) run_action system_cleanup; pause ;;
-      13) rm -f "$DEPS_STAMP"; run_action ensure_dependencies_once; pause ;;
+      13) kvm_menu ;;
       0)  echo "Thank you for using ${APP_NAME}."; exit 0 ;;
       *)  warn "Invalid selection."; pause ;;
     esac
@@ -2463,9 +3622,21 @@ print_help() {
 ${APP_NAME} v${APP_VERSION} - Made by ${AUTHOR}
 
 Usage:
-  sudo bash $0              Launch interactive toolkit menu
-  bash $0 --version         Show version and author
-  bash $0 --help            Show this help message
+  sudo bash $0                      Launch interactive toolkit menu
+  sudo bash $0 --panel              Install / Fix Pterodactyl Panel (v1 or v2)
+  sudo bash $0 --panel-restart      Restart Pterodactyl Panel services
+  sudo bash $0 --panel-fix          Fix Blueprint / Panel 500 error (permissions & cache)
+  sudo bash $0 --blueprint [DIR]    Install Blueprint + all .blueprint themes/extensions in DIR
+  sudo bash $0 --ssl                Setup Nginx + SSL (Let's Encrypt or Self-Signed)
+  sudo bash $0 --tunnel             Connect Cloudflare Tunnel
+  sudo bash $0 --docker             Install Docker & Docker Compose
+  sudo bash $0 --kvm                Create a protected KVM VM (root + Docker)
+  sudo bash $0 --proxmox            Install Real Proxmox VE (Debian Bookworm)
+  sudo bash $0 --proxmox-repos      Fix Proxmox APT repos (pve-no-subscription)
+  sudo bash $0 --proxmox-vmbr1      Setup vmbr1 NAT bridge (11.0.0.1/24)
+  sudo bash $0 --proxmox-dhcp       Fix Proxmox DHCP (DNSStubListener=no + dnsmasq)
+  bash $0 --version                 Show version and author
+  bash $0 --help                    Show this help message
 EOF
 }
 
@@ -2479,13 +3650,39 @@ main() {
   if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
     if have sudo; then
       [[ -f "$0" ]] && exec sudo bash "$0" "$@"
-      # Started as bash <(curl ...): sudo cannot reopen that stream, so fetch again.
-      exec sudo bash -c 'bash <(curl -fsSL https://raw.githubusercontent.com/GAMERADITYA764/linux/main/install.sh)'
+      # Started via process substitution or pipe: re-fetch with wget (or curl) under sudo.
+      local url="https://raw.githubusercontent.com/GAMERADITYA764/linux/main/install.sh"
+      if have wget; then
+        exec sudo bash -c 'bash <(wget -qO- "$1") "${@:2}"' _ "$url" "$@"
+      elif have curl; then
+        exec sudo bash -c 'bash <(curl -fsSL "$1") "${@:2}"' _ "$url" "$@"
+      fi
     fi
     need_root || exit 1
   fi
 
   init_state || exit 1
+
+  # If piped into bash (e.g. wget -qO- ... | sudo bash), attach stdin to /dev/tty for menus.
+  if [[ ! -t 0 && -r /dev/tty ]]; then
+    exec </dev/tty
+  fi
+
+  case "${1:-}" in
+    --blueprint)     blueprint_install_extensions "${2:-$PWD}" 1; exit $? ;;
+    --proxmox)       proxmox_install; exit $? ;;
+    --proxmox-repos) proxmox_fix_repos; exit $? ;;
+    --proxmox-vmbr1) proxmox_setup_vmbr1; exit $? ;;
+    --proxmox-dhcp)  proxmox_dhcp_fix; exit $? ;;
+    --panel)         ensure_dependencies_once && pterodactyl_install; exit $? ;;
+    --panel-restart) panel_restart; exit $? ;;
+    --panel-fix)     blueprint_fix_500; exit $? ;;
+    --kvm)           ensure_dependencies_once && kvm_create_vm; exit $? ;;
+    --ssl)           ensure_dependencies_once && nginx_ssl_setup; exit $? ;;
+    --docker)        ensure_dependencies_once && install_docker; exit $? ;;
+    --tunnel)        ensure_dependencies_once && cloudflare_connect; exit $? ;;
+  esac
+
   ensure_dependencies_once || exit 1
   main_menu
 }
